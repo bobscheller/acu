@@ -1,4 +1,5 @@
 //! Integration tests for `acu-daemon` JSON-RPC 2.0 server, permissions, safety, and HUD RPC.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;

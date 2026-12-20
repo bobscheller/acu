@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use acu_proto::audit::AuditLogger;
@@ -24,6 +25,7 @@ fn test_model_resolution_and_thinking_levels() {
     assert_eq!(default_thinking_level("unknown-model"), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn test_ensure_private_dir_and_symlink_rejection() {
     let tmp = tempfile::tempdir().unwrap();
@@ -100,18 +102,21 @@ fn test_settings_permissions_masking_and_validation() {
         }))
         .unwrap();
 
-    assert_eq!(
-        std::fs::symlink_metadata(cfg.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
-    assert_eq!(
-        std::fs::symlink_metadata(&cfg).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            std::fs::symlink_metadata(cfg.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     assert_eq!(pub_val["theme"]["colors"]["accent"], "#FF00AA");
     assert_eq!(pub_val["gemini"]["api_key_masked"], "AIza...7890");
     assert!(!serde_json::to_string(&pub_val)
@@ -159,6 +164,7 @@ fn test_audit_recursive_redaction_and_modes() {
         assert!(!text.contains(secret), "leaked {secret}");
     }
     assert!(text.contains("visible-ok"));
+    #[cfg(unix)]
     assert_eq!(
         std::fs::symlink_metadata(&log_path)
             .unwrap()
