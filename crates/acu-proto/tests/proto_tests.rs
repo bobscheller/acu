@@ -2,7 +2,9 @@
 use std::os::unix::fs::PermissionsExt;
 
 use acu_proto::audit::AuditLogger;
-use acu_proto::config::{ensure_private_dir, resolve_api_key};
+#[cfg(unix)]
+use acu_proto::config::ensure_private_dir;
+use acu_proto::config::resolve_api_key;
 use acu_proto::models::{default_thinking_level, resolve_model, ActiveWindowInfo};
 use acu_proto::safety::SafetyGatekeeper;
 use acu_proto::settings::SettingsManager;

@@ -246,11 +246,22 @@ fn test_detect_audio_tools() {
     );
     let driver = info.get("driver").and_then(|v| v.as_str()).unwrap_or("");
     assert!(
-        matches!(driver, "pipewire" | "pulseaudio" | "unavailable"),
+        matches!(
+            driver,
+            "pipewire" | "pulseaudio" | "wasapi" | "coreaudio" | "unavailable"
+        ),
         "unexpected driver: {driver}"
     );
-    assert!(info.get("record_bin").is_some());
-    assert!(info.get("play_bin").is_some());
+    #[cfg(target_os = "linux")]
+    {
+        assert!(info.get("record_bin").is_some());
+        assert!(info.get("play_bin").is_some());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(info.get("input_device").is_some());
+        assert!(info.get("output_device").is_some());
+    }
 }
 
 #[cfg(target_os = "linux")]
