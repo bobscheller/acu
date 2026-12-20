@@ -89,14 +89,15 @@ jobs:
           }
           Copy-Item -Force $hudExe (Join-Path $binDir "acu-hud.exe")
 
-          $windeployqt = Get-Command windeployqt.exe -ErrorAction SilentlyContinue
-          if (-not $windeployqt) {
-            $windeployqt = Get-ChildItem -Path $env:Qt6_DIR -Recurse -Filter windeployqt.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          $windeployqtPath = (Get-Command windeployqt.exe -ErrorAction SilentlyContinue).Source
+          if (-not $windeployqtPath -and $env:QT_ROOT_DIR) {
+            $candidate = Join-Path $env:QT_ROOT_DIR "bin\windeployqt.exe"
+            if (Test-Path $candidate) { $windeployqtPath = $candidate }
           }
-          if (-not $windeployqt) {
-            throw "windeployqt.exe not found on PATH or in Qt6_DIR"
+          if (-not $windeployqtPath) {
+            throw "windeployqt.exe not found on PATH or in QT_ROOT_DIR"
           }
-          & $windeployqt.FullName --release --no-translations --qmldir "hud\src\qml" (Join-Path $binDir "acu-hud.exe")
+          & $windeployqtPath --release --no-translations --qmldir "hud\src\qml" (Join-Path $binDir "acu-hud.exe")
           if ($LASTEXITCODE -ne 0) {
             throw "windeployqt failed with exit code $LASTEXITCODE"
           }
