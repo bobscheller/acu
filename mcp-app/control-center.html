@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Antigravity Computer Use — Control Center</title>
+  </head>
+  <body>
+    <div id="root" class="shell">
+      <header class="topbar">
+        <div class="title-group">
+          <span class="state-dot" id="state-dot"></span>
+          <h1 class="app-title">Computer Use</h1>
+          <span class="state-badge" id="state-badge">IDLE</span>
+          <span class="hud-count" id="hud-count">HUD: 0</span>
+        </div>
+        <div class="topbar-actions">
+          <div class="segmented" role="tablist" aria-label="View">
+            <button type="button" class="seg-btn active" id="btn-tab-dashboard" role="tab">Dashboard</button>
+            <button type="button" class="seg-btn" id="btn-tab-settings" role="tab">Settings</button>
+          </div>
+          <button type="button" class="btn btn-secondary" id="btn-toggle-hud">Toggle HUD</button>
+          <button type="button" class="btn btn-danger" id="btn-stop">Stop</button>
+        </div>
+      </header>
+
+      <section id="banner-error" class="banner banner-danger hidden"></section>
+
+      <!-- DASHBOARD VIEW -->
+      <div id="dashboard-view" class="view-stack">
+        <section id="confirmation-card" class="card confirmation-card hidden">
+          <div class="card-header">
+            <span class="pill pill-warning">CONFIRMATION REQUIRED</span>
+            <span class="meta" id="conf-category"></span>
+          </div>
+          <p class="conf-intent" id="conf-intent"></p>
+          <p class="conf-reason" id="conf-reason"></p>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary" id="btn-conf-approve">Approve</button>
+            <button type="button" class="btn btn-danger" id="btn-conf-deny">Deny</button>
+          </div>
+        </section>
+
+        <section class="card voice-card">
+          <div class="card-header">
+            <div class="voice-title">
+              <span>Gemini 4 Live Voice</span>
+              <span class="pill pill-warning hidden" id="privacy-badge">PRIVACY PAUSED</span>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-secondary" id="btn-toggle-mic" disabled>Mute</button>
+              <button type="button" class="btn btn-primary" id="btn-toggle-live">Start Voice</button>
+            </div>
+          </div>
+          <div class="rms-track">
+            <div class="rms-bar" id="rms-bar"></div>
+          </div>
+          <div class="transcripts" id="transcripts">
+            <div class="transcript-line hidden" id="user-transcript-row">
+              <span class="label">You:</span> <span id="user-transcript"></span>
+            </div>
+            <div class="transcript-line hidden" id="agent-transcript-row">
+              <span class="label">Gemini:</span> <span id="agent-transcript"></span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card composer-card">
+          <div class="composer-row">
+            <div class="segmented" role="group" aria-label="Task mode">
+              <button type="button" class="seg-btn active" id="mode-execute" data-mode="execute">Execute</button>
+              <button type="button" class="seg-btn" id="mode-guide" data-mode="guide">Guide</button>
+            </div>
+            <select id="model-tier" class="select" aria-label="Model tier">
+              <option value="fast">Fast (Hydrogen)</option>
+              <option value="balanced">Balanced (Neon)</option>
+              <option value="reasoning">Reasoning (Carbon)</option>
+              <option value="lite">Lite (3.5 Flash)</option>
+            </select>
+            <select id="display-select" class="select" aria-label="Target display">
+              <option value="focused">Focused Display</option>
+            </select>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="virtual-desktop" />
+            <span>Run on isolated virtual display (<code>ACU-Virtual</code>)</span>
+          </label>
+          <div class="goal-row">
+            <input
+              type="text"
+              id="goal-input"
+              class="text-input"
+              placeholder="Describe a desktop action or question for Guidance Mode..."
+            />
+            <button type="button" class="btn btn-primary" id="btn-run">Run</button>
+            <button type="button" class="btn btn-secondary" id="btn-clear-overlays">Clear</button>
+          </div>
+        </section>
+
+        <section class="card preview-card">
+          <div class="card-header">
+            <div class="preview-meta">
+              <span class="section-title">Desktop Preview</span>
+              <span class="meta" id="active-window-meta">Unknown window</span>
+            </div>
+            <div class="btn-row">
+              <label class="toggle-inline">
+                <input type="checkbox" id="auto-poll" checked />
+                <span>Auto (2s)</span>
+              </label>
+              <button type="button" class="btn btn-secondary" id="btn-refresh">Refresh</button>
+              <button type="button" class="btn btn-secondary hidden" id="btn-attach-context">Attach Context</button>
+              <button type="button" class="btn btn-secondary hidden" id="btn-ask-chat">Ask in Chat</button>
+            </div>
+          </div>
+          <div class="preview-frame">
+            <img id="preview-img" class="preview-img hidden" alt="Desktop preview" />
+            <div id="preview-empty" class="preview-empty">Waiting for desktop snapshot...</div>
+          </div>
+        </section>
+
+        <section class="card audit-card">
+          <div class="card-header">
+            <span class="section-title">Audit &amp; Intent Timeline</span>
+            <span class="meta" id="audit-count">0 events</span>
+          </div>
+          <div id="audit-list" class="audit-list">
+            <div class="empty-note">No audit events recorded yet.</div>
+          </div>
+        </section>
+      </div>
+
+      <!-- SETTINGS VIEW -->
+      <div id="settings-view" class="view-stack hidden">
+        <section id="settings-status" class="banner banner-info hidden"></section>
+
+        <!-- Theme & Colors -->
+        <section class="card">
+          <div class="card-header">
+            <span class="section-title">Appearance &amp; Theme</span>
+            <div class="btn-row">
+              <button type="button" class="btn btn-secondary" id="btn-reset-theme">Reset Preset</button>
+              <button type="button" class="btn btn-primary" id="btn-save-theme">Save Theme</button>
+            </div>
+          </div>
+
+          <div id="preset-grid" class="preset-grid"></div>
+
+          <div class="slider-row">
+            <label class="slider-item">
+              <span>Corner Radius: <strong id="radius-val">16px</strong></span>
+              <input type="range" id="theme-radius" min="0" max="24" step="1" value="16" />
+            </label>
+            <label class="slider-item">
+              <span>HUD Opacity: <strong id="opacity-val">96%</strong></span>
+              <input type="range" id="theme-opacity" min="0.5" max="1" step="0.02" value="0.96" />
+            </label>
+          </div>
+
+          <div id="color-grid" class="color-grid"></div>
+        </section>
+
+        <!-- Gemini API & Live Voice -->
+        <section class="card">
+          <div class="card-header">
+            <div class="preview-meta">
+              <span class="section-title">Gemini API &amp; Live Voice</span>
+              <span class="pill" id="gemini-key-badge">Checking...</span>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-secondary" id="btn-test-gemini">Test Gemini</button>
+              <button type="button" class="btn btn-danger" id="btn-clear-gemini-key">Clear Key</button>
+              <button type="button" class="btn btn-primary" id="btn-save-gemini">Save Gemini</button>
+            </div>
+          </div>
+          <div class="settings-grid-2">
+            <label class="field">
+              <span class="field-label">Gemini API Key (leave blank to keep existing)</span>
+              <input type="password" id="gemini-api-key" class="text-input" placeholder="AIza..." autocomplete="off" />
+            </label>
+            <label class="field">
+              <span class="field-label">Real-Time Voice Model</span>
+              <input type="text" id="gemini-live-model" class="text-input" value="gemini-4-live" />
+            </label>
+          </div>
+          <p class="field-hint">
+            Keys are saved locally in <code>settings.json</code> (mode <code>0600</code>). Real-time voice stays on Gemini 4 Live.
+          </p>
+        </section>
+
+        <!-- OpenAI-Compatible & LAN llama.cpp Endpoints -->
+        <section class="card">
+          <div class="card-header">
+            <span class="section-title">OpenAI-Compatible &amp; Local/LAN Endpoints</span>
+            <button type="button" class="btn btn-primary" id="btn-save-endpoints">Save Endpoints</button>
+          </div>
+          <div id="endpoint-templates" class="template-row"></div>
+          <div id="endpoints-list" class="endpoints-list"></div>
+          <datalist id="all-models-datalist"></datalist>
+        </section>
+
+        <!-- Model Tier Routing -->
+        <section class="card">
+          <div class="card-header">
+            <span class="section-title">Model Tier Routing (Execute &amp; Guide)</span>
+            <button type="button" class="btn btn-primary" id="btn-save-routes">Save Routing</button>
+          </div>
+          <div id="routes-list" class="routes-list"></div>
+          <p class="field-hint">
+            Assign any tier to Gemini or any configured OpenAI-compatible / local <code>llama.cpp</code> server.
+          </p>
+        </section>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

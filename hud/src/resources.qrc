@@ -1,0 +1,10 @@
+<RCC>
+    <qresource prefix="/">
+        <file>qml/PillButton.qml</file>
+        <file>qml/ControlPill.qml</file>
+        <file>qml/ConfirmationCard.qml</file>
+        <file>qml/OverlayCanvas.qml</file>
+        <file>qml/AgentCursor.qml</file>
+        <file>qml/SettingsWindow.qml</file>
+    </qresource>
+</RCC>

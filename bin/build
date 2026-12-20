@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HUD_CMAKE_DIR="${ROOT_DIR}/build/hud_cmake"
+export PATH="${HOME}/.local/share/mise/shims:${PATH}"
+
+mkdir -p "${ROOT_DIR}/build" "${HUD_CMAKE_DIR}"
+
+echo "[acu] Building Control Center MCP App (single-file HTML)..."
+(
+  cd "${ROOT_DIR}/mcp-app"
+  if command -v bun >/dev/null 2>&1; then
+    bun install --frozen-lockfile || bun install
+    bun run build
+  else
+    npm install
+    npm run build
+  fi
+)
+
+echo "[acu] Building native Rust workspace (acu, acu-daemon, acu-mcp)..."
+cd "${ROOT_DIR}"
+cargo build --release --workspace
+cp -f "${ROOT_DIR}/target/release/acu" "${ROOT_DIR}/build/acu"
+cp -f "${ROOT_DIR}/target/release/acu-daemon" "${ROOT_DIR}/build/acu-daemon"
+cp -f "${ROOT_DIR}/target/release/acu-mcp" "${ROOT_DIR}/build/acu-mcp"
+
+echo "[acu] Building acu-hud & offscreen HUD tests via CMake..."
+cmake -S "${ROOT_DIR}/hud" -B "${HUD_CMAKE_DIR}" -DCMAKE_BUILD_TYPE=Release
+cmake --build "${HUD_CMAKE_DIR}" --parallel
+cp -f "${HUD_CMAKE_DIR}/acu-hud" "${ROOT_DIR}/build/acu-hud"
+
+echo "[acu] Build complete: ${ROOT_DIR}/build/{acu,acu-daemon,acu-mcp,acu-hud}"

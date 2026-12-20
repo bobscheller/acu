@@ -1,0 +1,401 @@
+//! Integration tests for `acu-daemon` JSON-RPC 2.0 server, permissions, safety, and HUD RPC.
+
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+use acu_daemon::AcuDaemon;
+use acu_proto::audit::AuditLogger;
+use acu_proto::config::MAX_IPC_LINE_BYTES;
+use acu_proto::ipc::{read_bounded_line, send_ipc_request};
+use acu_proto::models::ActiveWindowInfo;
+use acu_proto::settings::SettingsManager;
+use acu_proto::testing::{FakeDesktopBackend, MemoryAudioBackend};
+use acu_proto::PlatformBackend;
+
+fn make_daemon(
+    dir: &TempDir,
+) -> (
+    AcuDaemon,
+    Arc<FakeDesktopBackend>,
+    Arc<MemoryAudioBackend>,
+    std::path::PathBuf,
+) {
+    let sock_dir = dir.path().join("run");
+    let sock_path = sock_dir.join("daemon.sock");
+    let audit = AuditLogger::new(Some(dir.path().join("audit"))).unwrap();
+    let settings = SettingsManager::new(Some(dir.path().join("settings.json")));
+    let backend = Arc::new(FakeDesktopBackend::new());
+    let audio = Arc::new(MemoryAudioBackend::new());
+    let daemon = AcuDaemon::new(
+        backend.clone(),
+        sock_path.clone(),
+        audit,
+        audio.clone(),
+        settings,
+    );
+    (daemon, backend, audio, sock_path)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b): (u32, u32) = (1, 0);
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let c = crc32(&out[start..]);
+    out.extend_from_slice(&c.to_be_bytes());
+}
+
+fn make_noisy_png(width: u32, height: u32) -> Vec<u8> {
+    // Deterministic LCG RGB noise wrapped in uncompressed zlib PNG so JPEG > 64 KiB.
+    let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+    let row_bytes = (width as usize) * 3;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for _y in 0..height {
+        raw.push(0); // filter type None
+        for _x in 0..width {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            raw.push((seed >> 24) as u8);
+            raw.push((seed >> 32) as u8);
+            raw.push((seed >> 40) as u8);
+        }
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + 32);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let chunks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, ch) in chunks.iter().enumerate() {
+        let is_last = i + 1 == chunks.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len = ch.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(ch);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[tokio::test]
+async fn socket_dir_0700_and_socket_0600_and_single_instance_lock() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, _, _, sock_path) = make_daemon(&dir);
+    daemon.start().await.unwrap();
+
+    let dir_mode = std::fs::metadata(sock_path.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "runtime dir must be 0700");
+
+    let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(sock_mode, 0o600, "unix socket must be 0600");
+
+    // Second daemon on the same socket path must fail due to flock.
+    let audit2 = AuditLogger::new(Some(dir.path().join("audit2"))).unwrap();
+    let settings2 = SettingsManager::new(Some(dir.path().join("settings2.json")));
+    let daemon2 = AcuDaemon::new(
+        Arc::new(FakeDesktopBackend::new()),
+        sock_path.clone(),
+        audit2,
+        Arc::new(MemoryAudioBackend::new()),
+        settings2,
+    );
+    assert!(daemon2.start().await.is_err());
+
+    let pong = send_ipc_request("core.ping", None, Some(&sock_path), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(pong["pong"], true);
+
+    daemon.stop().await.unwrap();
+    assert!(!sock_path.exists());
+}
+
+#[tokio::test]
+async fn dashboard_snapshot_exceeds_64kib_and_round_trips() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, backend, _, sock_path) = make_daemon(&dir);
+    backend.set_frame_png(make_noisy_png(800, 500));
+    daemon.start().await.unwrap();
+
+    let snap = send_ipc_request(
+        "core.dashboardSnapshot",
+        Some(json!({
+            "include_screenshot": true,
+            "max_long_edge": 800,
+            "jpeg_quality": 90,
+        })),
+        Some(&sock_path),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let serialized = serde_json::to_string(&snap).unwrap();
+    assert!(
+        serialized.len() > 64 * 1024,
+        "expected dashboardSnapshot > 64 KiB, got {} bytes",
+        serialized.len()
+    );
+    assert_eq!(snap["preview"]["mime_type"], "image/jpeg");
+    assert!(snap["displays"].as_array().unwrap().len() == 1);
+    assert!(snap["settings"].is_object());
+
+    daemon.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn escape_pressed_double_tap_triggers_emergency_stop() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, backend, _, sock_path) = make_daemon(&dir);
+    daemon.start().await.unwrap();
+
+    let first = send_ipc_request(
+        "core.escapePressed",
+        None,
+        Some(&sock_path),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["escape_override_triggered"], false);
+
+    let second = send_ipc_request(
+        "core.escapePressed",
+        None,
+        Some(&sock_path),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second["escape_override_triggered"], true);
+    assert_eq!(second["state"], "PAUSED_BY_USER");
+    assert!(backend.released_count() >= 1);
+
+    daemon.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn update_settings_broadcasts_hud_set_settings() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, _, _, sock_path) = make_daemon(&dir);
+    daemon.start().await.unwrap();
+
+    let stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (rh, mut wh) = stream.into_split();
+    let mut reader = BufReader::new(rh);
+
+    // Register as HUD client.
+    wh.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"core.registerHud\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    wh.flush().await.unwrap();
+
+    let mut saw_initial_settings = false;
+    let mut saw_reg_response = false;
+    while !(saw_initial_settings && saw_reg_response) {
+        let line = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("hud.setSettings") {
+            saw_initial_settings = true;
+        }
+        if msg.get("id").and_then(Value::as_i64) == Some(1) {
+            assert_eq!(msg["result"]["registered"], true);
+            saw_reg_response = true;
+        }
+    }
+
+    // Trigger core.updateSettings from another IPC client.
+    let updated = send_ipc_request(
+        "core.updateSettings",
+        Some(json!({ "theme": { "preset": "tokyo_night" } })),
+        Some(&sock_path),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["theme"]["preset"], "tokyo_night");
+
+    // HUD client must receive hud.setSettings broadcast with the updated preset.
+    let mut got_broadcast = false;
+    for _ in 0..5 {
+        let line = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("hud.setSettings") {
+            assert_eq!(msg["params"]["settings"]["theme"]["preset"], "tokyo_night");
+            got_broadcast = true;
+            break;
+        }
+    }
+    assert!(got_broadcast, "expected hud.setSettings broadcast");
+
+    daemon.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn step_action_yields_on_sensitive_window_without_actuating() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, backend, _, sock_path) = make_daemon(&dir);
+    backend.set_active_window(ActiveWindowInfo {
+        title: "Vault - 1Password".to_string(),
+        app_class: "1password".to_string(),
+        ..Default::default()
+    });
+    daemon.start().await.unwrap();
+
+    let res = send_ipc_request(
+        "core.stepAction",
+        Some(json!({
+            "action": "click",
+            "args": { "x": 500, "y": 500, "intent": "click vault" },
+            "display": "focused",
+        })),
+        Some(&sock_path),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res["executed"], false);
+    assert_eq!(res["verdict"], "yield");
+    assert_eq!(res["category"], "credential");
+    assert!(
+        backend.recorded_actions().is_empty(),
+        "must not actuate on sensitive window"
+    );
+
+    daemon.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn clean_capture_bidirectional_hud_handshake() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, backend, _, sock_path) = make_daemon(&dir);
+    daemon.start().await.unwrap();
+
+    let stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (rh, mut wh) = stream.into_split();
+    let mut reader = BufReader::new(rh);
+
+    wh.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"core.registerHud\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    wh.flush().await.unwrap();
+
+    // Drain initial registration messages.
+    loop {
+        let line = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        if msg.get("id").and_then(Value::as_i64) == Some(10) {
+            break;
+        }
+    }
+
+    let cap_task = tokio::spawn({
+        let backend = backend.clone();
+        async move { backend.capture_frame("focused", 0, "png", 90, true).await }
+    });
+
+    let mut saw_prepare = false;
+    let mut saw_restore = false;
+    for _ in 0..5 {
+        let line = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        match msg.get("method").and_then(Value::as_str) {
+            Some("hud.prepareCleanCapture") => {
+                saw_prepare = true;
+                let id = msg["id"].clone();
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "hidden": true },
+                });
+                let mut s = serde_json::to_string(&reply).unwrap();
+                s.push('\n');
+                wh.write_all(s.as_bytes()).await.unwrap();
+                wh.flush().await.unwrap();
+            }
+            Some("hud.restoreAfterCapture") => {
+                saw_restore = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_prepare, "expected hud.prepareCleanCapture request");
+    assert!(saw_restore, "expected hud.restoreAfterCapture notification");
+    assert!(cap_task.await.unwrap().is_ok());
+
+    daemon.stop().await.unwrap();
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Antigravity Computer Use
+Comment=Real-time Gemini 4 voice, guidance, and desktop automation
+Exec=acu toggle
+Icon=acu
+Terminal=false
+Categories=Utility;
+StartupWMClass=acu

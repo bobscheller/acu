@@ -1,0 +1,198 @@
+use std::os::unix::fs::PermissionsExt;
+
+use acu_proto::audit::AuditLogger;
+use acu_proto::config::{ensure_private_dir, resolve_api_key};
+use acu_proto::models::{default_thinking_level, resolve_model, ActiveWindowInfo};
+use acu_proto::safety::SafetyGatekeeper;
+use acu_proto::settings::SettingsManager;
+use acu_proto::url_guard::{normalize_base_url, validate_secret_no_control_chars};
+use serde_json::json;
+
+#[test]
+fn test_model_resolution_and_thinking_levels() {
+    assert_eq!(resolve_model(Some("fast")), "gemini-4-hydrogen");
+    assert_eq!(resolve_model(Some("balanced")), "gemini-4-neon");
+    assert_eq!(resolve_model(Some("reasoning")), "gemini-4-carbon");
+    assert_eq!(resolve_model(Some("lite")), "gemini-3.5-flash-lite");
+    assert_eq!(resolve_model(Some("custom-model")), "custom-model");
+
+    // Critical: gemini-4-hydrogen rejects "minimal" with HTTP 400.
+    assert_eq!(default_thinking_level("gemini-4-hydrogen"), Some("low"));
+    assert_eq!(default_thinking_level("gemini-4-neon"), Some("low"));
+    assert_eq!(default_thinking_level("gemini-4-carbon"), Some("medium"));
+    assert_eq!(default_thinking_level("gemini-3.5-flash-lite"), Some("minimal"));
+    assert_eq!(default_thinking_level("unknown-model"), None);
+}
+
+#[test]
+fn test_ensure_private_dir_and_symlink_rejection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("private");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    ensure_private_dir(&dir).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let sym = tmp.path().join("sym");
+    std::os::unix::fs::symlink(&real, &sym).unwrap();
+    assert!(ensure_private_dir(&sym).is_err());
+}
+
+#[test]
+fn test_url_guard_and_secret_validation() {
+    assert_eq!(
+        normalize_base_url("http://127.0.0.1:8080/v1/").unwrap(),
+        "http://127.0.0.1:8080/v1"
+    );
+    assert_eq!(
+        normalize_base_url("192.168.1.50:8080/v1").unwrap(),
+        "http://192.168.1.50:8080/v1"
+    );
+    assert_eq!(
+        normalize_base_url("llama-box.local:8080/v1").unwrap(),
+        "http://llama-box.local:8080/v1"
+    );
+    assert_eq!(
+        normalize_base_url("https://api.openai.com/v1").unwrap(),
+        "https://api.openai.com/v1"
+    );
+
+    for bad in [
+        "",
+        "file:///etc/passwd",
+        "file:/etc/passwd",
+        "ftp://192.168.1.10/v1",
+        "javascript:alert(1)",
+        "http://user:pass@192.168.1.50:8080/v1",
+        "http://192.168.1.50:8080/v1?x=1",
+        "http://192.168.1.50:8080/v1#frag",
+        "http://192.168.1.50:8080/v1\r\nX-Evil: 1",
+        "http://169.254.169.254/latest/meta-data",
+        "http://169.254.10.20:8080/v1",
+        "http://metadata.google.internal/computeMetadata/v1",
+        "http://[fd00:ec2::254]/latest",
+        "http://0.0.0.0:8080/v1",
+    ] {
+        assert!(normalize_base_url(bad).is_err(), "expected error for {bad:?}");
+    }
+
+    assert!(validate_secret_no_control_chars("sk-ok\r\nX-Evil: 1").is_err());
+}
+
+#[test]
+fn test_settings_permissions_masking_and_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg").join("settings.json");
+    let mgr = SettingsManager::new(Some(cfg.clone()));
+
+    let pub_val = mgr
+        .apply_update(&json!({
+            "theme": {"preset": "tokyo_night", "colors": {"accent": "#ff00aa"}},
+            "gemini": {"api_key": "AIzaSyTestKey12345678901234567890"},
+            "endpoints": [{"id": "lan", "name": "LAN", "base_url": "192.168.1.50:8080/v1", "default_model": "qwen2.5-vl"}],
+            "tier_routes": {"fast": {"provider": "lan", "model": "qwen2.5-vl"}}
+        }))
+        .unwrap();
+
+    assert_eq!(
+        std::fs::symlink_metadata(cfg.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&cfg).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(pub_val["theme"]["colors"]["accent"], "#FF00AA");
+    assert_eq!(pub_val["gemini"]["api_key_masked"], "AIza...7890");
+    assert!(!serde_json::to_string(&pub_val)
+        .unwrap()
+        .contains("AIzaSyTestKey12345678901234567890"));
+
+    let (prov, model, ep) = mgr.resolve_tier(Some("fast"));
+    assert_eq!(prov, "lan");
+    assert_eq!(model, "qwen2.5-vl");
+    assert_eq!(ep.unwrap().base_url, "http://192.168.1.50:8080/v1");
+
+    assert!(mgr
+        .apply_update(&json!({"endpoints": [{"id": "bad", "base_url": "http://169.254.169.254/v1"}]}))
+        .is_err());
+}
+
+#[test]
+fn test_audit_recursive_redaction_and_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = AuditLogger::new(Some(tmp.path().join("audit"))).unwrap();
+    let log_path = audit
+        .log(
+            "debug",
+            &json!({
+                "nested": {
+                    "api_key": "super-secret",
+                    "Authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+                    "list": [{"client_secret": "hidden-secret"}]
+                },
+                "msg": "Bad key AIzaSyD12345678901234567890abcdef and sk-proj12345678901234567890xyz",
+                "safe": "visible-ok"
+            }),
+            false,
+        )
+        .unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    for secret in [
+        "super-secret",
+        "hidden-secret",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "AIzaSyD12345678901234567890abcdef",
+        "sk-proj12345678901234567890xyz",
+    ] {
+        assert!(!text.contains(secret), "leaked {secret}");
+    }
+    assert!(text.contains("visible-ok"));
+    assert_eq!(
+        std::fs::symlink_metadata(&log_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn test_safety_gatekeeper_and_dotenv_resolution() {
+    let gk = SafetyGatekeeper::new();
+    let vault = ActiveWindowInfo {
+        title: "Unlock 1Password".to_string(),
+        app_class: "1password".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(gk.evaluate("type", &json!({"text": "pw"}), Some(&vault)).action, "yield");
+
+    let term = ActiveWindowInfo {
+        title: "PowerShell".to_string(),
+        app_class: "WindowsTerminal.exe".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        gk.evaluate("type", &json!({"text": "Remove-Item C:\\x -Recurse -Force"}), Some(&term))
+            .action,
+        "confirm"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join(".env"), "export GEMINI_API_KEY=\"dot-key-123\"\n").unwrap();
+    let (k, src) = resolve_api_key(Some("explicit-k"), Some(tmp.path()), false);
+    assert_eq!(k.as_deref(), Some("explicit-k"));
+    assert_eq!(src, "flag");
+}

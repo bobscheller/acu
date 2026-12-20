@@ -1,0 +1,29 @@
+[package]
+name = "acu-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+acu-proto = { path = "../acu-proto" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+image.workspace = true
+regex.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+once_cell.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

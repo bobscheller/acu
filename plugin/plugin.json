@@ -1,0 +1,15 @@
+{
+  "name": "acu",
+  "displayName": "Antigravity Computer Use",
+  "version": "0.1.0",
+  "description": "Real-time desktop automation, visual screen guidance, isolated virtual-display GUI QA, and Gemini 4 Live voice/video control.",
+  "author": {
+    "name": "Brian Scheller"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Computer Use Control Center side pane and check active displays",
+    "Highlight where a setting or control is on my screen using Guidance Mode",
+    "Run an isolated GUI check on ACU-Virtual using desktop-operator"
+  ]
+}

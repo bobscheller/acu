@@ -1,0 +1,13 @@
+target/
+build/
+dist/
+*.so
+.env
+.env.*
+!.env.example
+plugin/.project_root
+plugin/static/
+mcp-app/node_modules/
+pkgbuild/pkg/
+pkgbuild/src/
+*.pkg.tar.*

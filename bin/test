@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HUD_CMAKE_DIR="${ROOT_DIR}/build/hud_cmake"
+export PATH="${HOME}/.local/share/mise/shims:${PATH}"
+
+echo "[acu] Typechecking Control Center MCP App..."
+(
+  cd "${ROOT_DIR}/mcp-app"
+  if command -v bun >/dev/null 2>&1; then
+    bun run typecheck
+  else
+    npm run typecheck
+  fi
+)
+
+echo "[acu] Running Qt offscreen HUD tests via ctest..."
+ctest --test-dir "${HUD_CMAKE_DIR}" --output-on-failure
+
+echo "[acu] Running Rust workspace tests..."
+cd "${ROOT_DIR}"
+cargo test --workspace

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PLUGIN_SRC="${ROOT_DIR}/plugin"
+PLUGIN_DST="${HOME}/.gemini/config/plugins/acu"
+
+PLUGIN_ONLY=0
+PACKAGE_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --plugin-only) PLUGIN_ONLY=1 ;;
+    --package-only) PACKAGE_ONLY=1 ;;
+    -h|--help)
+      echo "Usage: ./bin/install [--plugin-only | --package-only]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown flag: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+chmod +x "${PLUGIN_SRC}/bin/acu-mcp"
+
+echo "[acu] Installing Antigravity plugin to ${PLUGIN_DST}..."
+mkdir -p "${PLUGIN_DST}"
+rm -rf "${PLUGIN_DST}/assets" "${PLUGIN_DST}/bin" "${PLUGIN_DST}/skills" "${PLUGIN_DST}/agents" "${PLUGIN_DST}/rules" "${PLUGIN_DST}/acu_mcp" "${PLUGIN_DST}/static"
+cp -a "${PLUGIN_SRC}/plugin.json" "${PLUGIN_DST}/plugin.json"
+cp -a "${PLUGIN_SRC}/mcp_config.json" "${PLUGIN_DST}/mcp_config.json"
+cp -a "${PLUGIN_SRC}/README.md" "${PLUGIN_DST}/README.md"
+cp -a "${PLUGIN_SRC}/assets" "${PLUGIN_DST}/assets"
+cp -a "${PLUGIN_SRC}/bin" "${PLUGIN_DST}/bin"
+cp -a "${PLUGIN_SRC}/skills" "${PLUGIN_DST}/skills"
+cp -a "${PLUGIN_SRC}/agents" "${PLUGIN_DST}/agents"
+cp -a "${PLUGIN_SRC}/rules" "${PLUGIN_DST}/rules"
+printf '%s\n' "${ROOT_DIR}" > "${PLUGIN_DST}/.project_root"
+chmod +x "${PLUGIN_DST}/bin/acu-mcp"
+
+if [[ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]]; then
+  LS_ADDR="${ANTIGRAVITY_LS_ADDRESS:-localhost:5387}"
+  echo "[acu] Refreshing MCP server acu_acu-mcp on ${LS_ADDR}..."
+  curl -sf -H "Content-Type: application/json" \
+    -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
+    -d '{"serverName": "acu_acu-mcp"}' \
+    "http://${LS_ADDR}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null || true
+fi
+
+if [[ "${PLUGIN_ONLY}" -eq 1 ]]; then
+  echo "[acu] Plugin install complete."
+  exit 0
+fi
+
+echo "[acu] Building Arch package via makepkg..."
+cd "${ROOT_DIR}/pkgbuild"
+if [[ "${PACKAGE_ONLY}" -eq 1 || ! -t 0 ]]; then
+  makepkg -f --noconfirm
+  echo "[acu] Package built in ${ROOT_DIR}/pkgbuild/"
+  echo "[acu] Install system-wide with: sudo pacman -U ${ROOT_DIR}/pkgbuild/acu-*.pkg.tar.*"
+else
+  makepkg -fsi
+fi

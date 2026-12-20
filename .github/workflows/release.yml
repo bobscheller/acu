@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 Bundle
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $ver = "dev"
+          }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "zip_name=acu-$ver-windows-x64.zip" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Typecheck and build Control Center MCP App
+        working-directory: mcp-app
+        run: |
+          npm install
+          npm run typecheck
+          npm run build
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test Rust workspace
+        run: cargo test --workspace
+
+      - name: Build Rust release binaries
+        run: cargo build --release --workspace
+
+      - name: Install Qt 6.8
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.*"
+
+      - name: Build acu-hud.exe and run offscreen Qt tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          cmake -S hud -B build-hud -DCMAKE_BUILD_TYPE=Release -DACU_BUILD_TESTS=ON
+          cmake --build build-hud --config Release --parallel
+          ctest --test-dir build-hud -C Release --output-on-failure
+
+      - name: Stage self-contained Windows bundle and run windeployqt
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD "dist\acu-windows-x64"
+          $binDir = Join-Path $stage "bin"
+          $pluginDir = Join-Path $stage "plugin"
+          New-Item -ItemType Directory -Force -Path $binDir, $pluginDir | Out-Null
+
+          foreach ($exe in @("acu.exe", "acu-daemon.exe", "acu-mcp.exe")) {
+            Copy-Item -Force "target\release\$exe" (Join-Path $binDir $exe)
+          }
+
+          $hudCandidates = @(
+            "build-hud\Release\acu-hud.exe",
+            "build-hud\acu-hud.exe"
+          )
+          $hudExe = $hudCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $hudExe) {
+            throw "acu-hud.exe not found in build-hud"
+          }
+          Copy-Item -Force $hudExe (Join-Path $binDir "acu-hud.exe")
+
+          $windeployqt = Get-Command windeployqt.exe -ErrorAction SilentlyContinue
+          if (-not $windeployqt) {
+            $windeployqt = Get-ChildItem -Path $env:Qt6_DIR -Recurse -Filter windeployqt.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $windeployqt) {
+            throw "windeployqt.exe not found on PATH or in Qt6_DIR"
+          }
+          & $windeployqt.FullName --release --no-translations --qmldir "hud\src\qml" (Join-Path $binDir "acu-hud.exe")
+          if ($LASTEXITCODE -ne 0) {
+            throw "windeployqt failed with exit code $LASTEXITCODE"
+          }
+
+          foreach ($item in @("plugin.json", "README.md", "assets", "skills", "agents", "rules")) {
+            Copy-Item -Recurse -Force "plugin\$item" (Join-Path $pluginDir $item)
+          }
+          Copy-Item -Force "packaging\windows\install.ps1" $stage
+          Copy-Item -Force "packaging\windows\uninstall.ps1" $stage
+          Copy-Item -Force "packaging\windows\README-WINDOWS.txt" $stage
+          Copy-Item -Force "LICENSE" $stage
+
+          $zipPath = Join-Path $PWD "dist\${{ steps.meta.outputs.zip_name }}"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Write-Host "Created $zipPath"
+          Get-Item $zipPath | Format-List Name, Length
+
+      - name: Upload Windows bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: acu-windows-x64
+          path: dist/${{ steps.meta.outputs.zip_name }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ steps.meta.outputs.zip_name }}
+          generate_release_notes: true
+          body: |
+            ## Antigravity Computer Use (`${{ github.ref_name }}`)
+
+            ### Windows x64 (Zero Prerequisites — No Python, Rust, or Admin Needed)
+            1. Download **`${{ steps.meta.outputs.zip_name }}`** below and extract it.
+            2. Right-click **`install.ps1`** → **Run with PowerShell** (or run `powershell -ExecutionPolicy Bypass -File .\install.ps1`).
+            3. Click the gear icon (**Settings**) on the HUD pill — or open **Computer Use → Settings** in Antigravity — and paste your own Gemini API key (or point it at a local Ollama / `llama.cpp` server).
+
+            Press **`Esc` twice** quickly (`Esc Esc`) or move your physical mouse anytime to pause automation immediately.
