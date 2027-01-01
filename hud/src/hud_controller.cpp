@@ -286,6 +286,50 @@ void HudController::clearAnnotations() {
         m_annotations.clear();
         emit annotationsChanged();
     }
+    if (m_ipc && m_ipc->isConnected()) {
+        m_ipc->sendRequest(QStringLiteral("core.clearAnnotations"), {});
+    }
+}
+
+void HudController::guideNextStep() {
+    if (m_ipc && m_ipc->isConnected()) {
+        m_ipc->sendRequest(QStringLiteral("core.guideNextStep"), {{QStringLiteral("wait"), false}});
+    }
+}
+
+void HudController::toggleGuideAutoAdvance() {
+    const bool next = !m_guideAutoAdvance;
+    m_guideAutoAdvance = next;
+    emit guideChanged();
+    if (m_ipc && m_ipc->isConnected()) {
+        m_ipc->sendRequest(
+            QStringLiteral("core.setGuideAutoAdvance"),
+            {{QStringLiteral("enabled"), next}}
+        );
+    }
+}
+
+void HudController::dismissGuide() {
+    m_guideActive = false;
+    m_guideSummary.clear();
+    m_guideDone = false;
+    emit guideChanged();
+    clearAnnotations();
+}
+
+void HudController::applyGuideState(const QJsonObject &params) {
+    m_guideActive = params.value(QStringLiteral("active")).toBool(m_guideActive);
+    if (params.contains(QStringLiteral("goal")))
+        m_guideGoal = params.value(QStringLiteral("goal")).toString();
+    if (params.contains(QStringLiteral("summary")))
+        m_guideSummary = params.value(QStringLiteral("summary")).toString();
+    if (params.contains(QStringLiteral("step")))
+        m_guideStep = qMax(1, params.value(QStringLiteral("step")).toInt(m_guideStep));
+    if (params.contains(QStringLiteral("done")))
+        m_guideDone = params.value(QStringLiteral("done")).toBool(false);
+    if (params.contains(QStringLiteral("auto_advance")))
+        m_guideAutoAdvance = params.value(QStringLiteral("auto_advance")).toBool(m_guideAutoAdvance);
+    emit guideChanged();
 }
 
 void HudController::toggleLive() {
@@ -414,6 +458,12 @@ void HudController::applyState(const QJsonObject &params) {
 
     if (m_state == QLatin1String("IDLE") || m_state == QLatin1String("PAUSED_BY_USER") ||
         m_state == QLatin1String("STOPPED")) {
+        // Clear the user's submitted prompt intent once a terminal summary/reason arrives
+        // so the HUD ticker surfaces Gemini's actual answer instead of masking it.
+        if (!nextStatus.isEmpty() && !m_intentText.isEmpty()) {
+            m_intentText.clear();
+            emit intentChanged();
+        }
         if (m_hasConfirmation) {
             m_hasConfirmation = false;
             m_confirmationId.clear();
@@ -544,7 +594,13 @@ void HudController::handleNotification(const QString &method, const QJsonObject 
     } else if (method == QLatin1String("hud.setAnnotations")) {
         applyAnnotations(params);
     } else if (method == QLatin1String("hud.clearAnnotations")) {
-        clearAnnotations();
+        m_annotationTtlTimer.stop();
+        if (!m_annotations.isEmpty()) {
+            m_annotations.clear();
+            emit annotationsChanged();
+        }
+    } else if (method == QLatin1String("hud.setGuideState")) {
+        applyGuideState(params);
     } else if (method == QLatin1String("hud.setPillVisible")) {
         setPillVisible(params.value(QStringLiteral("visible")).toBool(true));
     } else if (method == QLatin1String("hud.togglePill")) {

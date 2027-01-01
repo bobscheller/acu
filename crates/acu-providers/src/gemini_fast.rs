@@ -71,7 +71,8 @@ fn annotate_screen_decl() -> Value {
             },
             "clear_existing": { "type": "BOOLEAN" },
             "ttl_ms": { "type": "INTEGER" },
-            "summary": { "type": "STRING", "description": "Concise 1-sentence guidance summary for the user." }
+            "summary": { "type": "STRING", "description": "Concise 1-sentence guidance summary for the user." },
+            "done": { "type": "BOOLEAN", "description": "Set true if this completes the user's question/goal with no further steps on subsequent screens; false if more steps follow." }
         }),
         &["annotations"],
     )

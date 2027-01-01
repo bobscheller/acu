@@ -1463,6 +1463,7 @@ or configure ~/.config/gemini-api/config.yaml."
 
         let is_gemini_fast = matches!(turn_backend, TurnBackend::GeminiFast(_));
         let mut tool_summary = String::new();
+        let mut tool_done: Option<bool> = None;
 
         for fc in interaction.function_calls() {
             if fc.name == "annotate_screen" {
@@ -1478,6 +1479,9 @@ or configure ~/.config/gemini-api/config.yaml."
                             tool_summary = s.trim().to_string();
                         }
                     }
+                }
+                if let Some(d) = fc.arguments.get("done").and_then(Value::as_bool) {
+                    tool_done = Some(d);
                 }
                 rendered_count += anns.len();
                 let count = anns.len();
@@ -1544,6 +1548,18 @@ or configure ~/.config/gemini-api/config.yaml."
         if summary.is_empty() {
             summary = format!("Rendered {rendered_count} guidance annotation(s).");
         }
+
+        let guide_done = tool_done.unwrap_or(all_anns.is_empty());
+        self.emit(
+            "guide_state",
+            json!({
+                "summary": summary,
+                "done": guide_done,
+                "annotations": all_anns,
+                "display": target_display.name,
+            }),
+        )
+        .await;
 
         self.emit(
             "state",

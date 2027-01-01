@@ -61,6 +61,13 @@ class HudController : public QObject {
 
     Q_PROPERTY(QVariantList annotations READ annotations NOTIFY annotationsChanged)
 
+    Q_PROPERTY(bool guideActive READ guideActive NOTIFY guideChanged)
+    Q_PROPERTY(QString guideGoal READ guideGoal NOTIFY guideChanged)
+    Q_PROPERTY(QString guideSummary READ guideSummary NOTIFY guideChanged)
+    Q_PROPERTY(int guideStep READ guideStep NOTIFY guideChanged)
+    Q_PROPERTY(bool guideDone READ guideDone NOTIFY guideChanged)
+    Q_PROPERTY(bool guideAutoAdvance READ guideAutoAdvance NOTIFY guideChanged)
+
     Q_PROPERTY(QVariantMap settings READ settings NOTIFY settingsChanged)
     Q_PROPERTY(QVariantMap endpointTestResult READ endpointTestResult NOTIFY endpointTestResultChanged)
 
@@ -114,6 +121,13 @@ public:
 
     QVariantList annotations() const { return m_annotations; }
 
+    bool guideActive() const { return m_guideActive; }
+    QString guideGoal() const { return m_guideGoal; }
+    QString guideSummary() const { return m_guideSummary; }
+    int guideStep() const { return m_guideStep; }
+    bool guideDone() const { return m_guideDone; }
+    bool guideAutoAdvance() const { return m_guideAutoAdvance; }
+
     QVariantMap settings() const { return m_settings; }
     QVariantMap endpointTestResult() const { return m_endpointTestResult; }
 
@@ -144,6 +158,9 @@ public:
     Q_INVOKABLE void emergencyStop();
     Q_INVOKABLE void escapePressed();
     Q_INVOKABLE void clearAnnotations();
+    Q_INVOKABLE void guideNextStep();
+    Q_INVOKABLE void toggleGuideAutoAdvance();
+    Q_INVOKABLE void dismissGuide();
     Q_INVOKABLE void toggleLive();
     Q_INVOKABLE void toggleMic();
     Q_INVOKABLE void openSettings();
@@ -167,6 +184,7 @@ signals:
     void cursorChanged();
     void rippleTriggered();
     void annotationsChanged();
+    void guideChanged();
     void settingsChanged();
     void endpointTestResultChanged();
     void confirmationChanged();
@@ -178,6 +196,7 @@ private:
     void applyState(const QJsonObject &params);
     void applyLiveState(const QJsonObject &params);
     void applyAnnotations(const QJsonObject &params);
+    void applyGuideState(const QJsonObject &params);
     void applySettings(const QJsonObject &settingsObj);
 
     IpcClient *m_ipc = nullptr;
@@ -217,6 +236,12 @@ private:
     double m_rippleNormY = 500.0;
 
     QVariantList m_annotations;
+    bool m_guideActive = false;
+    QString m_guideGoal;
+    QString m_guideSummary;
+    int m_guideStep = 1;
+    bool m_guideDone = false;
+    bool m_guideAutoAdvance = false;
     QTimer m_annotationTtlTimer;
     QTimer m_cursorFadeTimer;
     QTimer m_tooltipTimer;

@@ -62,7 +62,9 @@ pub fn annotate_screen_parameters() -> Value {
                 }
             },
             "clear_existing": { "type": "boolean" },
-            "ttl_ms": { "type": "integer" }
+            "ttl_ms": { "type": "integer" },
+            "summary": { "type": "string", "description": "Concise 1-sentence guidance summary for the user." },
+            "done": { "type": "boolean", "description": "True if this completes the user's question/goal with no further steps on subsequent screens; false if more steps follow." }
         },
         "required": ["annotations"]
     })

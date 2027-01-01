@@ -16,6 +16,26 @@ pub const DEFAULT_IDLE_HEARTBEAT_S: f64 = 2.0;
 /// 4.0 FPS minimum interval when active or changing.
 pub const DEFAULT_ACTIVE_INTERVAL_S: f64 = 0.25;
 
+/// Compute a `64x36` grayscale luma thumbnail for cheap screen-change detection.
+pub fn luma_thumb_64x36(image_bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(image_bytes).ok()?;
+    let gray = img.to_luma8();
+    Some(image::imageops::resize(&gray, 64, 36, FilterType::Triangle).into_raw())
+}
+
+/// Mean absolute difference between two equally sized grayscale byte buffers.
+pub fn mean_abs_delta(a: &[u8], b: &[u8]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| x.abs_diff(y) as u64)
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
 /// Delta-gated JPEG encoder for low-bandwidth Gemini Live video streaming.
 ///
 /// Downsamples each frame to a `64x36` grayscale luma thumbnail to measure screen

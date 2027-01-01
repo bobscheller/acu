@@ -21,7 +21,10 @@ use acu_proto::config::{
     MAX_IPC_LINE_BYTES,
 };
 use acu_proto::ipc::read_bounded_line;
-use acu_proto::models::{ConfirmationRequest, LiveStateSnapshot, SessionState, TaskResult};
+use acu_proto::models::{
+    ActiveWindowInfo, ConfirmationRequest, DisplayInfo, LiveStateSnapshot, SessionState,
+    TaskResult,
+};
 use acu_proto::safety::SafetyGatekeeper;
 use acu_proto::settings::{SettingsManager, GEMINI_AVAILABLE_MODELS};
 use acu_proto::traits::{BackendHooks, PlatformBackend};
@@ -32,6 +35,82 @@ use acu_providers::gemini_interactions::{
 use acu_providers::gemini_live::{GeminiLiveSessionManager, LiveCallbacks};
 use acu_providers::openai_compat::probe_openai_endpoint;
 use acu_providers::runner::{ComputerUseRunner, ConfirmCallback, RunOptions, RunnerEventCallback};
+use acu_providers::video_stream::{luma_thumb_64x36, mean_abs_delta};
+
+/// Compute display-global pixel hit boxes `(ann_idx, x1, y1, x2, y2)` for clickable guide annotations.
+pub fn annotation_hit_boxes(
+    annotations: &[Value],
+    display: &DisplayInfo,
+) -> Vec<(usize, f64, f64, f64, f64)> {
+    let w = display.logical_width.max(1) as f64;
+    let h = display.logical_height.max(1) as f64;
+    let ox = display.x as f64;
+    let oy = display.y as f64;
+    let mut boxes = Vec::new();
+
+    for (idx, ann) in annotations.iter().enumerate() {
+        let kind = ann.get("kind").and_then(Value::as_str).unwrap_or("");
+        let nx = ann.get("x").and_then(Value::as_f64).unwrap_or(500.0);
+        let ny = ann.get("y").and_then(Value::as_f64).unwrap_or(500.0);
+        let nw = ann.get("width").and_then(Value::as_f64).unwrap_or(120.0);
+        let nh = ann.get("height").and_then(Value::as_f64).unwrap_or(56.0);
+
+        match kind {
+            "highlight_box" => {
+                let cx = ox + (nx / 1000.0) * w;
+                let cy = oy + (ny / 1000.0) * h;
+                let bw = ((nw / 1000.0) * w).max(24.0) + 48.0;
+                let bh = ((nh / 1000.0) * h).max(24.0) + 48.0;
+                boxes.push((idx, cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0));
+            }
+            "pulse_ring" => {
+                let cx = ox + (nx / 1000.0) * w;
+                let cy = oy + (ny / 1000.0) * h;
+                let diam = ((nw / 1000.0) * w)
+                    .min((nh / 1000.0) * h)
+                    .max(48.0)
+                    + 40.0;
+                boxes.push((
+                    idx,
+                    cx - diam / 2.0,
+                    cy - diam / 2.0,
+                    cx + diam / 2.0,
+                    cy + diam / 2.0,
+                ));
+            }
+            "arrow" => {
+                let tx = ann.get("to_x").or_else(|| ann.get("toX")).and_then(Value::as_f64).unwrap_or(nx);
+                let ty = ann.get("to_y").or_else(|| ann.get("toY")).and_then(Value::as_f64).unwrap_or(ny);
+                let cx = ox + (tx / 1000.0) * w;
+                let cy = oy + (ty / 1000.0) * h;
+                boxes.push((idx, cx - 28.0, cy - 28.0, cx + 28.0, cy + 28.0));
+            }
+            "step_badge" => {
+                let cx = ox + (nx / 1000.0) * w;
+                let cy = oy + (ny / 1000.0) * h;
+                boxes.push((idx, cx - 24.0, cy - 24.0, cx + 24.0, cy + 24.0));
+            }
+            _ => {}
+        }
+    }
+    boxes
+}
+
+#[derive(Debug, Clone, Default)]
+struct GuideSession {
+    active: bool,
+    goal: String,
+    display_id: String,
+    model_tier: String,
+    ttl_ms: u64,
+    step: u32,
+    summary: String,
+    done: bool,
+    auto_advance: bool,
+    history: Vec<String>,
+    active_annotations: Vec<Value>,
+    watcher_gen: u64,
+}
 
 /// Timeout for the bidirectional `hud.prepareCleanCapture` clean-capture handshake.
 pub const CLEAN_CAPTURE_HUD_TIMEOUT: Duration = Duration::from_millis(600);
@@ -76,6 +155,9 @@ struct DaemonInner {
     active_task: Mutex<Option<ActiveTask>>,
     task_dispatch_lock: AsyncMutex<()>,
 
+    guide_session: Mutex<GuideSession>,
+    guide_watcher_task: Mutex<Option<JoinHandle<()>>>,
+
     pending_confirmations: Mutex<HashMap<String, PendingConfirmation>>,
 
     lock_file: Mutex<Option<FileLock>>,
@@ -116,6 +198,8 @@ impl AcuDaemon {
             hud_rpc_waiters: Mutex::new(HashMap::new()),
             active_task: Mutex::new(None),
             task_dispatch_lock: AsyncMutex::new(()),
+            guide_session: Mutex::new(GuideSession::default()),
+            guide_watcher_task: Mutex::new(None),
             pending_confirmations: Mutex::new(HashMap::new()),
             lock_file: Mutex::new(None),
             accept_task: Mutex::new(None),
@@ -364,6 +448,7 @@ impl AcuDaemon {
         }
 
         let _ = self.inner.emergency_stop("DAEMON_SHUTDOWN").await;
+        self.inner.abort_guide_watcher();
         let _ = self.inner.shutdown_tx.send(true);
 
         let accept = self.inner.accept_task.lock().unwrap().take();
@@ -687,8 +772,263 @@ impl DaemonInner {
         }
     }
 
+    fn guide_state_payload(&self) -> Value {
+        let g = self.guide_session.lock().unwrap();
+        json!({
+            "active": g.active,
+            "goal": g.goal,
+            "step": g.step,
+            "summary": g.summary,
+            "done": g.done,
+            "auto_advance": g.auto_advance,
+        })
+    }
+
+    fn broadcast_guide_state(&self) {
+        let payload = self.guide_state_payload();
+        self.broadcast("hud.setGuideState", &payload);
+    }
+
+    fn abort_guide_watcher(&self) {
+        if let Some(h) = self.guide_watcher_task.lock().unwrap().take() {
+            h.abort();
+        }
+    }
+
+    fn clear_guide_session(&self, clear_hud_annotations: bool) {
+        {
+            let mut g = self.guide_session.lock().unwrap();
+            g.active = false;
+            g.summary.clear();
+            g.done = false;
+            g.history.clear();
+            g.active_annotations.clear();
+            g.watcher_gen = g.watcher_gen.wrapping_add(1);
+        }
+        self.abort_guide_watcher();
+        self.broadcast_guide_state();
+        if clear_hud_annotations {
+            self.broadcast("hud.clearAnnotations", &json!({}));
+        }
+    }
+
+    fn spawn_guide_target_watcher(self: &Arc<Self>, display_name: String) {
+        let (watcher_gen, ttl_ms) = {
+            let mut g = self.guide_session.lock().unwrap();
+            if !g.active || g.active_annotations.is_empty() {
+                return;
+            }
+            g.watcher_gen = g.watcher_gen.wrapping_add(1);
+            (g.watcher_gen, g.ttl_ms)
+        };
+        self.abort_guide_watcher();
+
+        let inner = self.clone();
+        let handle = tokio::spawn(async move {
+            let Ok(display) = inner.backend.resolve_display(&display_name).await else {
+                return;
+            };
+            let mut engaged: Option<(usize, ActiveWindowInfo, Option<Vec<u8>>, Instant)> = None;
+            let mut last_frame_check = Instant::now();
+
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+
+                let (still_active, annotations) = {
+                    let g = inner.guide_session.lock().unwrap();
+                    if !g.active || g.watcher_gen != watcher_gen {
+                        return;
+                    }
+                    (g.active, g.active_annotations.clone())
+                };
+                if !still_active || annotations.is_empty() || inner.is_task_running() {
+                    continue;
+                }
+
+                let boxes = annotation_hit_boxes(&annotations, &display);
+                if boxes.is_empty() {
+                    return;
+                }
+
+                let Ok((cx, cy)) = inner.backend.get_cursor_pos().await else {
+                    continue;
+                };
+                let cur_win = inner.backend.get_active_window().await.unwrap_or_default();
+
+                let hovered = boxes
+                    .iter()
+                    .find(|&&(_, x1, y1, x2, y2)| cx >= x1 && cx <= x2 && cy >= y1 && cy <= y2)
+                    .map(|&(idx, _, _, _, _)| idx);
+
+                if let Some(ann_idx) = hovered {
+                    if engaged.as_ref().map(|e| e.0) != Some(ann_idx) {
+                        let base_thumb = inner
+                            .backend
+                            .capture_frame(&display.name, 320, "jpeg", 60, false)
+                            .await
+                            .ok()
+                            .and_then(|f| luma_thumb_64x36(&f.data));
+                        engaged = Some((ann_idx, cur_win.clone(), base_thumb, Instant::now()));
+                        last_frame_check = Instant::now();
+                        continue;
+                    }
+                }
+
+                if let Some((eng_idx, ref eng_win, ref base_thumb, eng_at)) = engaged {
+                    if hovered.is_none() && eng_at.elapsed() > Duration::from_millis(1500) {
+                        engaged = None;
+                        continue;
+                    }
+
+                    let win_changed = (!eng_win.address.is_empty() && cur_win.address != eng_win.address)
+                        || (!eng_win.title.is_empty() && cur_win.title != eng_win.title);
+
+                    let mut screen_changed = false;
+                    if !win_changed && last_frame_check.elapsed() >= Duration::from_millis(350) {
+                        last_frame_check = Instant::now();
+                        if let Some(base) = base_thumb {
+                            if let Ok(frame) = inner
+                                .backend
+                                .capture_frame(&display.name, 320, "jpeg", 60, false)
+                                .await
+                            {
+                                if let Some(now_thumb) = luma_thumb_64x36(&frame.data) {
+                                    if mean_abs_delta(base, &now_thumb) >= 5.0 {
+                                        screen_changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if win_changed || screen_changed {
+                        engaged = None;
+                        let (next_anns, should_auto_advance) = {
+                            let mut g = inner.guide_session.lock().unwrap();
+                            if !g.active || g.watcher_gen != watcher_gen {
+                                return;
+                            }
+                            if win_changed {
+                                g.active_annotations.clear();
+                            } else if eng_idx < g.active_annotations.len() {
+                                g.active_annotations.remove(eng_idx);
+                            }
+                            let remaining_clickable =
+                                annotation_hit_boxes(&g.active_annotations, &display).len();
+                            if remaining_clickable == 0 {
+                                g.active_annotations.clear();
+                            }
+                            let advance = g.auto_advance
+                                && !g.done
+                                && (win_changed || remaining_clickable == 0);
+                            (g.active_annotations.clone(), advance)
+                        };
+
+                        if next_anns.is_empty() {
+                            inner.broadcast("hud.clearAnnotations", &json!({}));
+                        } else {
+                            inner.broadcast(
+                                "hud.setAnnotations",
+                                &json!({
+                                    "annotations": next_anns,
+                                    "clear_existing": true,
+                                    "ttl_ms": ttl_ms,
+                                }),
+                            );
+                        }
+
+                        if should_auto_advance {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            let _ = inner.run_guide_next_step(false).await;
+                            return;
+                        }
+                        if next_anns.is_empty() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        *self.guide_watcher_task.lock().unwrap() = Some(handle);
+    }
+
+    async fn run_guide_next_step(self: &Arc<Self>, wait: bool) -> Result<Value> {
+        let (goal, step, history, display_id, model_tier, ttl_ms) = {
+            let mut g = self.guide_session.lock().unwrap();
+            if !g.active || g.goal.trim().is_empty() {
+                bail!("No active Guide session.");
+            }
+            g.step += 1;
+            g.done = false;
+            g.summary = "Checking next step...".to_string();
+            g.active_annotations.clear();
+            g.watcher_gen = g.watcher_gen.wrapping_add(1);
+            (
+                g.goal.clone(),
+                g.step,
+                g.history.clone(),
+                if g.display_id.is_empty() {
+                    "focused".to_string()
+                } else {
+                    g.display_id.clone()
+                },
+                if g.model_tier.is_empty() {
+                    "fast".to_string()
+                } else {
+                    g.model_tier.clone()
+                },
+                if g.ttl_ms == 0 { 20000 } else { g.ttl_ms },
+            )
+        };
+        self.abort_guide_watcher();
+        self.broadcast("hud.clearAnnotations", &json!({}));
+        self.broadcast_guide_state();
+
+        let prompt = if history.is_empty() {
+            goal
+        } else {
+            format!(
+                "Overall goal: {goal}\nPrevious steps completed:\n{}\nNow inspect the current screen and highlight ONLY the next immediate step (step {step}). Set done=true if the goal is now complete.",
+                history.join("\n")
+            )
+        };
+
+        let opts = RunOptions {
+            mode: "guide".to_string(),
+            model_tier_or_id: model_tier,
+            display_id,
+            virtual_desktop: false,
+            max_steps: 25,
+            ttl_ms,
+            allow_fallback: true,
+            enable_prompt_injection_detection: true,
+        };
+
+        let runner = self.build_runner();
+        if wait {
+            let res = runner.execute(&prompt, opts).await;
+            return Ok(serde_json::to_value(res)?);
+        }
+
+        let running = Arc::new(AtomicBool::new(true));
+        let r_flag = running.clone();
+        let r_clone = runner.clone();
+        let handle = tokio::spawn(async move {
+            let res = r_clone.execute(&prompt, opts).await;
+            r_flag.store(false, Ordering::SeqCst);
+            res
+        });
+        *self.active_task.lock().unwrap() = Some(ActiveTask {
+            runner,
+            handle,
+            running,
+        });
+        Ok(json!({ "started": true, "mode": "guide", "step": step }))
+    }
+
     async fn emergency_stop(&self, reason: &str) -> Value {
         self.set_state(SessionState::PausedByUser, reason);
+        self.abort_guide_watcher();
         let confirmations: Vec<PendingConfirmation> = self
             .pending_confirmations
             .lock()
@@ -764,6 +1104,50 @@ impl DaemonInner {
                             }
                         }
                         inner.broadcast("hud.setState", &payload);
+                    }
+                    "guide_state" => {
+                        let summary = payload
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let done = payload
+                            .get("done")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let anns = payload
+                            .get("annotations")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let disp = payload
+                            .get("display")
+                            .and_then(Value::as_str)
+                            .unwrap_or("focused")
+                            .to_string();
+                        let should_watch = {
+                            let mut g = inner.guide_session.lock().unwrap();
+                            if g.active {
+                                g.summary = summary.clone();
+                                g.done = done;
+                                g.active_annotations = anns;
+                                if !summary.is_empty() {
+                                    let step = g.step;
+                                    g.history.push(format!("Step {step}: {summary}"));
+                                    if g.history.len() > 8 {
+                                        let drop_n = g.history.len() - 8;
+                                        g.history.drain(0..drop_n);
+                                    }
+                                }
+                                !g.active_annotations.is_empty()
+                            } else {
+                                false
+                            }
+                        };
+                        inner.broadcast_guide_state();
+                        if should_watch {
+                            inner.spawn_guide_target_watcher(disp);
+                        }
                     }
                     "intent" => inner.broadcast("hud.intent", &payload),
                     "annotations" => inner.broadcast("hud.setAnnotations", &payload),
@@ -1044,7 +1428,7 @@ impl DaemonInner {
             }
         }
 
-        let default_tier = if mode == "guide" { "balanced" } else { "fast" };
+        let default_tier = "fast";
         let opts = RunOptions {
             mode: mode.clone(),
             model_tier_or_id: params
@@ -1078,6 +1462,29 @@ impl DaemonInner {
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
         };
+
+        if mode == "guide" {
+            {
+                let mut g = self.guide_session.lock().unwrap();
+                let keep_auto = g.auto_advance;
+                g.active = true;
+                g.goal = goal.clone();
+                g.display_id = opts.display_id.clone();
+                g.model_tier = opts.model_tier_or_id.clone();
+                g.ttl_ms = opts.ttl_ms;
+                g.step = 1;
+                g.summary = "Analyzing screen...".to_string();
+                g.done = false;
+                g.auto_advance = keep_auto;
+                g.history.clear();
+                g.active_annotations.clear();
+                g.watcher_gen = g.watcher_gen.wrapping_add(1);
+            }
+            self.abort_guide_watcher();
+            self.broadcast_guide_state();
+        } else {
+            self.clear_guide_session(false);
+        }
 
         let runner = self.build_runner();
         if wait {
@@ -1298,6 +1705,14 @@ impl DaemonInner {
                         "params": { "settings": self.settings.to_public_dict() },
                     }),
                 );
+                Self::send_to_client(
+                    client_tx,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "hud.setGuideState",
+                        "params": self.guide_state_payload(),
+                    }),
+                );
                 Ok(json!({
                     "registered": true,
                     "state": st.as_str(),
@@ -1398,8 +1813,21 @@ impl DaemonInner {
                 Ok(json!({ "ok": true, "count": count }))
             }
             "core.clearAnnotations" => {
-                self.broadcast("hud.clearAnnotations", &json!({}));
+                self.clear_guide_session(true);
                 Ok(json!({ "ok": true }))
+            }
+            "core.guideNextStep" => {
+                let wait = params.get("wait").and_then(Value::as_bool).unwrap_or(false);
+                self.run_guide_next_step(wait).await
+            }
+            "core.setGuideAutoAdvance" => {
+                let enabled = params
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.guide_session.lock().unwrap().auto_advance = enabled;
+                self.broadcast_guide_state();
+                Ok(json!({ "ok": true, "auto_advance": enabled }))
             }
             "core.listDisplays" => Ok(serde_json::to_value(self.backend.list_displays().await?)?),
             "core.confirmAction" => {

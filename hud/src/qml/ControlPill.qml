@@ -435,10 +435,100 @@ Window {
                 }
             }
 
+            // Floating Guide Mode Answer Banner
+            Rectangle {
+                id: guideBanner
+                objectName: "guideBanner"
+                Layout.fillWidth: true
+                visible: hud.guideActive && hud.guideSummary.length > 0
+                implicitHeight: guideBannerCol.implicitHeight + 16
+                radius: Math.min(10, theme.cornerRadius)
+                color: theme.surfaceAlt
+                border.width: 1
+                border.color: hud.guideDone ? theme.success : theme.warning
+
+                Rectangle {
+                    width: 3
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.topMargin: 6
+                    anchors.bottomMargin: 6
+                    anchors.leftMargin: 3
+                    radius: 1.5
+                    color: hud.guideDone ? theme.success : theme.warning
+                }
+
+                ColumnLayout {
+                    id: guideBannerCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: 13
+                    anchors.rightMargin: 10
+                    anchors.topMargin: 8
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Text {
+                            text: hud.guideDone
+                                ? qsTr("GUIDE \u00B7 COMPLETE")
+                                : qsTr("GUIDE \u00B7 STEP %1").arg(hud.guideStep)
+                            color: hud.guideDone ? theme.success : theme.warning
+                            font.pixelSize: 10
+                            font.bold: true
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        PillButton {
+                            objectName: "guideAutoButton"
+                            text: hud.guideAutoAdvance ? qsTr("Auto: On") : qsTr("Auto")
+                            variant: hud.guideAutoAdvance ? "accent" : "default"
+                            pixelSize: 10
+                            horizontalPadding: 10
+                            onClicked: hud.toggleGuideAutoAdvance()
+                        }
+
+                        PillButton {
+                            objectName: "guideNextButton"
+                            visible: !hud.guideDone
+                            text: qsTr("Next Step")
+                            variant: "warning"
+                            pixelSize: 10
+                            horizontalPadding: 12
+                            onClicked: hud.guideNextStep()
+                        }
+
+                        PillButton {
+                            objectName: "guideDismissButton"
+                            text: qsTr("Done")
+                            pixelSize: 10
+                            horizontalPadding: 10
+                            onClicked: hud.dismissGuide()
+                        }
+                    }
+
+                    Text {
+                        id: guideSummaryText
+                        objectName: "guideSummaryText"
+                        Layout.fillWidth: true
+                        text: hud.guideSummary
+                        color: theme.foreground
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+
             // Live intent / status / fallback ticker
             RowLayout {
                 Layout.fillWidth: true
-                visible: hud.intentText.length > 0 || hud.statusText.length > 0 || hud.fallbackNotice.length > 0
+                visible: (!guideBanner.visible || hud.fallbackNotice.length > 0 || hud.state === "PAUSED_BY_USER")
+                    && (hud.intentText.length > 0 || hud.statusText.length > 0 || hud.fallbackNotice.length > 0)
                 spacing: 8
                 Layout.leftMargin: 4
                 Layout.rightMargin: 4

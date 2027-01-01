@@ -332,6 +332,68 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!hud.minimized(), 1500);
         QCOMPARE(pillWin->width(), 720);
 
+        // Regression test: HUD ticker bug — IDLE + summary clears intentText so statusText surfaces
+        hud.submitPrompt("Where is Export?");
+        QCOMPARE(hud.intentText(), QString("Where is Export?"));
+        sendToHud(QJsonObject{
+            {"jsonrpc", "2.0"},
+            {"method", "hud.setState"},
+            {"params", QJsonObject{
+                {"state", "IDLE"},
+                {"summary", "Export is inside the File menu."}
+            }},
+        });
+        QTRY_COMPARE_WITH_TIMEOUT(hud.statusText(), QString("Export is inside the File menu."), 1500);
+        QCOMPARE(hud.intentText(), QString(""));
+
+        // Verify Floating Guide Answer Banner, Next Step, Auto toggle, and Dismiss
+        auto *guideBanner = pillWin->findChild<QQuickItem *>("guideBanner");
+        auto *guideNextBtn = pillWin->findChild<QQuickItem *>("guideNextButton");
+        auto *guideAutoBtn = pillWin->findChild<QQuickItem *>("guideAutoButton");
+        auto *guideDismissBtn = pillWin->findChild<QQuickItem *>("guideDismissButton");
+        QVERIFY(guideBanner != nullptr);
+        QVERIFY(guideNextBtn != nullptr);
+        QVERIFY(guideAutoBtn != nullptr);
+        QVERIFY(guideDismissBtn != nullptr);
+        QVERIFY(!guideBanner->isVisible());
+
+        sendToHud(QJsonObject{
+            {"jsonrpc", "2.0"},
+            {"method", "hud.setGuideState"},
+            {"params", QJsonObject{
+                {"active", true},
+                {"goal", "Change font size"},
+                {"step", 1},
+                {"summary", "Click Settings in the top-right corner."},
+                {"done", false},
+                {"auto_advance", false}
+            }},
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(hud.guideActive(), 1500);
+        QCOMPARE(hud.guideStep(), 1);
+        QVERIFY(!hud.guideDone());
+        QVERIFY(guideBanner->isVisible());
+        QVERIFY(guideNextBtn->isVisible());
+
+        receivedMsgs.clear();
+        hud.guideNextStep();
+        QTRY_VERIFY_WITH_TIMEOUT(!receivedMsgs.isEmpty(), 1500);
+        QCOMPARE(receivedMsgs.last().value("method").toString(), QString("core.guideNextStep"));
+
+        receivedMsgs.clear();
+        hud.toggleGuideAutoAdvance();
+        QTRY_VERIFY_WITH_TIMEOUT(!receivedMsgs.isEmpty(), 1500);
+        QCOMPARE(receivedMsgs.last().value("method").toString(), QString("core.setGuideAutoAdvance"));
+        QCOMPARE(receivedMsgs.last().value("params").toObject().value("enabled").toBool(), true);
+        QVERIFY(hud.guideAutoAdvance());
+
+        receivedMsgs.clear();
+        hud.dismissGuide();
+        QVERIFY(!hud.guideActive());
+        QVERIFY(!guideBanner->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(!receivedMsgs.isEmpty(), 1500);
+        QCOMPARE(receivedMsgs.last().value("method").toString(), QString("core.clearAnnotations"));
+
         ipc.stop();
     }
 };

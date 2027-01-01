@@ -10,11 +10,11 @@ use tempfile::TempDir;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use acu_daemon::AcuDaemon;
+use acu_daemon::{annotation_hit_boxes, AcuDaemon};
 use acu_proto::audit::AuditLogger;
 use acu_proto::config::MAX_IPC_LINE_BYTES;
 use acu_proto::ipc::{read_bounded_line, send_ipc_request};
-use acu_proto::models::ActiveWindowInfo;
+use acu_proto::models::{ActiveWindowInfo, DisplayInfo};
 use acu_proto::settings::SettingsManager;
 use acu_proto::testing::{FakeDesktopBackend, MemoryAudioBackend};
 use acu_proto::PlatformBackend;
@@ -397,6 +397,154 @@ async fn clean_capture_bidirectional_hud_handshake() {
     assert!(saw_prepare, "expected hud.prepareCleanCapture request");
     assert!(saw_restore, "expected hud.restoreAfterCapture notification");
     assert!(cap_task.await.unwrap().is_ok());
+
+    daemon.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn guide_hit_boxes_auto_advance_and_clear_annotations() {
+    let display = DisplayInfo {
+        id: "eDP-1".to_string(),
+        name: "eDP-1".to_string(),
+        x: 100,
+        y: 50,
+        logical_width: 1000,
+        logical_height: 800,
+        physical_width: 1000,
+        physical_height: 800,
+        scale: 1.0,
+        is_focused: true,
+        is_virtual: false,
+    };
+    let anns = vec![
+        json!({"kind": "highlight_box", "x": 500, "y": 500, "width": 100, "height": 50}),
+        json!({"kind": "pulse_ring", "x": 200, "y": 300, "width": 40, "height": 40}),
+        json!({"kind": "arrow", "x": 100, "y": 100, "to_x": 300, "to_y": 200}),
+        json!({"kind": "step_badge", "x": 700, "y": 400}),
+        json!({"kind": "callout", "x": 800, "y": 100, "label": "Info only"}),
+    ];
+    let boxes = annotation_hit_boxes(&anns, &display);
+    // callout must be skipped; remaining 4 clickable primitives produce hit boxes
+    assert_eq!(boxes.len(), 4);
+    assert_eq!(boxes[0].0, 0);
+    // highlight_box center = (100+500, 50+400) = (600, 450); width = 100+48=148; height = 40+48=88
+    assert!((boxes[0].1 - 526.0).abs() < 1.0 && (boxes[0].3 - 674.0).abs() < 1.0);
+    assert!((boxes[0].2 - 406.0).abs() < 1.0 && (boxes[0].4 - 494.0).abs() < 1.0);
+    // arrow uses tip (to_x=300 -> 400, to_y=200 -> 210)
+    assert_eq!(boxes[2].0, 2);
+    assert!((boxes[2].1 - 372.0).abs() < 1.0 && (boxes[2].3 - 428.0).abs() < 1.0);
+
+    let dir = TempDir::new().unwrap();
+    let (daemon, _, _, sock_path) = make_daemon(&dir);
+    daemon.start().await.unwrap();
+
+    let stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (rh, mut wh) = stream.into_split();
+    let mut reader = BufReader::new(rh);
+    wh.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"core.registerHud\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    wh.flush().await.unwrap();
+
+    let mut saw_initial_guide = false;
+    let mut saw_reg = false;
+    while !(saw_initial_guide && saw_reg) {
+        let line = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("hud.setGuideState") {
+            assert_eq!(msg["params"]["active"], false);
+            saw_initial_guide = true;
+        }
+        if msg.get("id").and_then(Value::as_i64) == Some(1) {
+            saw_reg = true;
+        }
+    }
+
+    // Enable auto-advance and verify broadcast
+    let aa = send_ipc_request(
+        "core.setGuideAutoAdvance",
+        Some(json!({ "enabled": true })),
+        Some(&sock_path),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(aa["auto_advance"], true);
+
+    let mut saw_aa_broadcast = false;
+    for _ in 0..4 {
+        let line = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("hud.setGuideState") {
+            assert_eq!(msg["params"]["auto_advance"], true);
+            saw_aa_broadcast = true;
+            break;
+        }
+    }
+    assert!(saw_aa_broadcast);
+
+    // core.clearAnnotations resets guide session and broadcasts both notifications
+    let clr = send_ipc_request(
+        "core.clearAnnotations",
+        None,
+        Some(&sock_path),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clr["ok"], true);
+
+    let mut saw_clr_guide = false;
+    let mut saw_clr_ann = false;
+    for _ in 0..6 {
+        let line = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        match msg.get("method").and_then(Value::as_str) {
+            Some("hud.setGuideState") => {
+                assert_eq!(msg["params"]["active"], false);
+                saw_clr_guide = true;
+            }
+            Some("hud.clearAnnotations") => {
+                saw_clr_ann = true;
+            }
+            _ => {}
+        }
+        if saw_clr_guide && saw_clr_ann {
+            break;
+        }
+    }
+    assert!(saw_clr_guide && saw_clr_ann);
+
+    // core.guideNextStep errors cleanly when no Guide session is active
+    let next_err = send_ipc_request(
+        "core.guideNextStep",
+        Some(json!({ "wait": false })),
+        Some(&sock_path),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(next_err.is_err());
 
     daemon.stop().await.unwrap();
 }
