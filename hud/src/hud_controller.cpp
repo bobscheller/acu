@@ -593,9 +593,9 @@ void HudController::handleRequest(
         if (m_pillWindow)
             m_pillWindow->update();
 
-        // Why: Wait 28 ms (~1.7 frames @ 60 Hz) so the Wayland/Quartz compositor flushes
+        // Why: Wait 14 ms (~1 frame @ 60–120 Hz) so the Wayland/Quartz compositor flushes
         // the transparent HUD frame before `grim`/`screencapture` grabs the desktop.
-        QTimer::singleShot(28, this, [this, id] {
+        QTimer::singleShot(14, this, [this, id] {
             if (m_ipc) {
                 m_ipc->sendResponse(id, {{QStringLiteral("clean"), true}});
             }

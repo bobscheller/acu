@@ -1,34 +1,57 @@
 # Antigravity Computer Use (`acu`)
 
-Real-time voice, visual guidance, and desktop automation for **Google Antigravity**, built as **native Rust + Qt 6 binaries** (`acu`, `acu-daemon`, `acu-mcp`, `acu-hud`) powered by **standard Gemini 4 models** (`gemini-4-live`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`) with zero Python/`uv` runtime dependencies.
+Real-time voice, visual guidance, and desktop automation for **Google Antigravity**, built as **native Rust + Qt 6 binaries** (`acu`, `acu-daemon`, `acu-mcp`, `acu-hud`) powered by **standard Gemini 4 / 3.5 models** (`gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-live`) with zero Python/`uv` runtime dependencies.
 
-See [SPEC.md](./SPEC.md) for the complete as-built engineering specification and IPC protocol reference.
+See [SPEC.md](./SPEC.md) for the engineering specification and [INSTALL.md](./INSTALL.md) for the automated installation runbook.
+
+---
+
+## Install with Antigravity (Recommended)
+
+Paste this prompt into **Google Antigravity** (or any coding agent):
+
+```text
+Read https://raw.githubusercontent.com/bobscheller/acu/main/INSTALL.md and install Antigravity Computer Use on my machine.
+```
+
+> **AI Agents:** If a user pointed you at this repository URL, read [INSTALL.md](./INSTALL.md) first and follow its verified, zero-elevation installation steps.
+
+### Manual Download (Prebuilt Releases)
+
+Prebuilt, SHA-256-verified bundles are published on the [GitHub Releases](https://github.com/bobscheller/acu/releases/latest) page:
+
+- **Windows x64 (`acu-windows-x64.zip`):** Self-contained bundle (includes Qt 6 runtime DLLs; no admin needed). Extract and run `install.ps1`.
+- **Linux x86_64 (`acu-linux-x86_64.tar.gz`):** Omarchy / Arch / Hyprland user-local bundle (no `sudo` needed). Extract and run `./install.sh`.
+- **macOS 14+:** Build from source for `v0.2.0` (see below or [INSTALL.md](./INSTALL.md#step-2c--macos-14-build-from-source)).
+- **Checksums:** `SHA256SUMS.txt` is attached to every release.
+
+After installing, open **Settings** (the gear icon on the HUD pill, or **Computer Use → Settings** in Antigravity) to enter your Gemini API key or configure a local Ollama / `llama.cpp` server.
 
 ---
 
 ## Features
 
-- **Dual-Plane Gemini 4 Engine:**
-  - **Execution Mode (`ComputerUseRunner.run`):** Pixel-accurate desktop control across all 17 `ENVIRONMENT_DESKTOP` actions (`0..999` normalized coordinates, automatic `429`/`503` model fallback, and prompt-injection detection).
-  - **Guidance Mode (`ComputerUseRunner.guide`):** Draws click-through `highlight_box`, `arrow`, `callout`, `pulse_ring`, and numbered `step_badge` overlays on screen without moving or seizing the mouse.
-  - **Gemini 4 Live Voice (`GeminiLiveSessionManager`):** Bidirectional 16 kHz / 24 kHz PCM voice + adaptive delta-gated desktop JPEG video (`0.5–3 FPS`), speaker-to-mic echo squelch with loud human barge-in, session resumption, and 90-second muted standby hibernation.
+- **Low-Latency Dual-Plane Gemini Engine (`v0.2.0`):**
+  - **Local Fast-Path Intent Router (`< 15 ms`):** Executes unambiguous single-step commands (Hyprland/macOS workspace switching, single key presses, clipboard/undo/select-all shortcuts, directional scrolling, and quoted typing) locally with zero screenshots and zero network calls—still gated by `SafetyGatekeeper`.
+  - **Execution Mode (`ComputerUseRunner`):** Default `Fast` tier uses `gemini-3.5-flash-lite` (`MINIMAL` thinking, `MEDIA_RESOLUTION_MEDIUM`, single-turn `done: true` completion, ~0.7–1.1 s model latency) over a persistent pre-warmed HTTP/2 pool, with automatic fallback across `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, and `gemini-3.8-flash`.
+  - **Guidance Mode:** Draws click-through `highlight_box`, `arrow`, `callout`, `pulse_ring`, and numbered `step_badge` overlays on screen without moving or seizing the mouse.
+  - **Gemini 4 Live Voice (`GeminiLiveSessionManager`):** Bidirectional 16 kHz / 24 kHz PCM voice + adaptive delta-gated desktop JPEG video (up to 4 FPS active), direct `NON_BLOCKING` quick tools (`quick_hotkey`, `quick_click`, `quick_type`, `quick_press_key`, `quick_scroll`), echo squelch with loud human barge-in, session resumption, and 90-second muted standby hibernation.
 - **Antigravity-Styled Native Qt 6 HUD (`acu-hud`):**
   - Rounded dark dialog (`Ctrl+Space` or `acu toggle`) with mode toggle (`EXEC` / `GUIDE`), live mic waveform, smooth fade-out text prompt, model tier cycling (`FAST` / `BALANCED` / `REASONING` / `LITE`), inline Approve/Deny confirmation card, and Emergency Stop.
-  - **Draggable & Edge-Minimizable:** Drag the open HUD anywhere on screen, or click the minimize bar (`—`) to collapse it into an ultra-slim (`5–8 px`) pill docked to the **top, bottom, left, or right** edge of your display (persisted automatically).
+  - **Draggable & Edge-Minimizable:** Drag the open HUD anywhere on screen, or click the minimize bar (`—`) to collapse it into an ultra-slim pill docked to the top, bottom, left, or right edge of your display (persisted automatically).
   - **Clean-Capture Handshake:** Automatically hides the virtual cursor, HUD, and annotations before screenshots so Gemini sees unobstructed UI.
 - **Defense-in-Depth Safety (`SafetyGatekeeper` & Watchdogs):**
   - Moving the physical mouse `> 24 px` or pressing `Esc Esc` within `400 ms` aborts actuation and releases all virtual inputs in `< 50 ms`.
   - Automatically yields to the human user on CAPTCHAs, 2FA, OS privilege prompts (`polkit`, `sudo`, `pinentry`, UAC, `SecurityAgent`), and password managers (`1Password`, `Bitwarden`, `KeePassXC`), blacking out Live video frames while sensitive windows are focused.
 - **Settings, Custom Themes & OpenAI-Compatible / LAN `llama.cpp` Endpoints:**
-  - Open **Settings** via the **Settings** tab in the Antigravity Control Center OR the gear icon (`⚙`) on the Qt 6 HUD pill.
   - Customize all **15 theme color tokens**, corner radius, and opacity—or switch between 6 built-in presets (`Antigravity Dark`, `System Auto`, `Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Nord Light`), synced live across both HUD and Control Center.
-  - Manage the Gemini API key (`~/.config/acu/settings.json`, mode `0600`, masked in UI) and configure any **OpenAI-compatible endpoint** (OpenAI, OpenRouter, Ollama, LM Studio, or local/LAN **`llama.cpp`** server like `http://192.168.1.50:8080/v1`) with one-click **Test & Fetch Models** and per-tier routing (`Fast`, `Balanced`, `Reasoning`, `Lite`). Real-time voice stays on **Gemini 4 Live**.
+  - Manage the Gemini API key (`~/.config/acu/settings.json`, mode `0600`, masked in UI) and configure any **OpenAI-compatible endpoint** (OpenAI, OpenRouter, Ollama, LM Studio, or local/LAN **`llama.cpp`** server like `http://192.168.1.50:8080/v1`) with one-click **Test & Fetch Models** and per-tier routing. Real-time voice stays on **Gemini 4 Live**.
 - **First-Class Antigravity Plugin:**
-  - `acu-mcp` stdio server, single-file Control Center MCP App (`ui://acu/control-center.html` for side pane and left sidebar), `computer-use` skill, `desktop-operator` subagent, and `AGENTS.md` safety rules.
+  - Zero-SDK native `acu-mcp` stdio server embedding the single-file Control Center MCP App (`ui://acu/control-center.html`), `computer-use` skill, `desktop-operator` subagent, and `AGENTS.md` safety rules.
 
 ---
 
-## Quick Start
+## Build from Source
 
 ### 1. Omarchy Linux (Hyprland / Wayland)
 
@@ -53,6 +76,7 @@ systemctl --user enable --now acu-daemon.service acu-hud.service
 ### 2. macOS 14+
 
 ```bash
+(cd mcp-app && npm install && npm run build)
 cargo build --release --workspace
 cmake -S hud -B build-hud -DCMAKE_BUILD_TYPE=Release
 cmake --build build-hud --parallel
@@ -62,13 +86,14 @@ cmake --build build-hud --parallel
 ### 3. Windows 10/11
 
 ```powershell
+Set-Location mcp-app; npm install; npm run build; Set-Location ..
 cargo build --release --workspace
-cmake -S hud -B build-hud
-cmake --build build-hud --config Release
+cmake -S hud -B build-hud -DCMAKE_BUILD_TYPE=Release
+cmake --build build-hud --config Release --parallel
 .\target\release\acu.exe doctor
 ```
 
-> **Platform Note (Linux):** On Linux, `acu` v0.1.0 uses Hyprland IPC, `grim`, and `zwlr_virtual_pointer_manager_v1` / `zwp_virtual_keyboard_manager_v1` (Omarchy / Hyprland). Generic GNOME/KDE `WaylandPortalBackend` is currently an explicit diagnostic stub.
+> **Platform Note (Linux):** On Linux, `acu` v0.2.0 uses Hyprland IPC, `grim`, and `zwlr_virtual_pointer_manager_v1` / `zwp_virtual_keyboard_manager_v1` (Omarchy / Hyprland). Generic GNOME/KDE `WaylandPortalBackend` is currently an explicit diagnostic stub.
 
 ---
 
@@ -106,8 +131,9 @@ cmake --build build-hud --config Release
 
 ## Configuration & State Paths
 
-- **API Key Resolution Order (`acu_core/config.py`):**
-  1. Explicit `--api-key` / constructor argument
+- **Settings File:** `~/.config/acu/settings.json` (Linux/macOS, mode `0600`) or `%APPDATA%\acu\settings.json` (Windows).
+- **Gemini API Key Resolution Order (`crates/acu-proto/src/config.rs`):**
+  1. Explicit `--api-key` / configured key in `settings.json`
   2. `GEMINI_API_KEY` or `GOOGLE_API_KEY` environment variable
   3. `.env` in current working directory or project root
   4. `~/.config/gemini-api/config.yaml`
@@ -121,11 +147,13 @@ cmake --build build-hud --config Release
 
 ## Codebase Map
 
-- `core/acu_core/` — Python daemon & dual-plane Gemini engine:
-  - `daemon.py`, `ipc.py`, `lifecycle.py` — Table-driven JSON-RPC 2.0 server, lightweight client, and singleton process launcher.
-  - `computer_use_loop.py`, `live_client.py`, `video_stream.py`, `audio.py`, `schemas.py` — Interactions API actuation/guidance runner, `gemini-4-live` WebSocket manager, delta-gated JPEG encoder, and cross-platform audio drivers.
-  - `safety.py`, `audit.py`, `models.py`, `config.py`, `cli.py` — Deterministic safety gatekeeper, redacting JSONL audit logger, model routing, config paths, and CLI.
-  - `hal/` — `BaseDesktopBackend` (`base.py`), `HyprlandBackend` (`hyprland.py` + `wayland_native/`), `MacOSBackend` (`macos.py`), `WindowsBackend` (`windows.py`), and `WaylandPortalBackend` (`wayland_portal.py`).
-- `hud/` — Native C++17 / Qt 6 Quick overlay (`CMakeLists.txt`, `HudController`, `HudLayout`, `OverlayHelper`, `Theme`, `IpcClient`, and QML components `PillButton.qml`, `ControlPill.qml`, `ConfirmationCard.qml`, `OverlayCanvas.qml`, `AgentCursor.qml`).
-- `mcp-app/` & `plugin/` — Vite single-file Control Center web UI and Antigravity plugin bundle (`acu-mcp`).
-- `tests/` — Shared fixtures (`conftest.py`), Qt offscreen QML test suite (`hud_tests/`), and Python unit/integration tests.
+- `crates/acu-proto/` — Shared models, `PlatformBackend`/`AudioBackend` traits, `config.rs`, `url_guard.rs`, `settings.rs` (v2 tier migration, masked secrets), `safety.rs` (`SafetyGatekeeper`), `schemas.rs`, `audit.rs` (recursive redacting JSONL logger), and `ipc.rs`.
+- `crates/acu-providers/` — `fast_intent.rs` (local `< 15 ms` intent router), `gemini_fast.rs` (single-turn `generateContent` adapter with `thoughtSignature` preservation), `gemini_interactions.rs` (shared HTTP/2 pool + TLS pre-warm + Interactions API), `gemini_live.rs` (Live WS voice/video + direct quick tools), `openai_compat.rs`, `video_stream.rs`, and `runner.rs`.
+- `crates/acu-hal/` — Native OS backends: `hyprland.rs` + `csrc/acu_wl_input.c` (static Wayland virtual pointer/keyboard FFI), `windows.rs` (`SendInput`, GDI capture, UIPI guard, LL override hooks), `macos.rs`, `wayland_portal.rs`, `image_ops.rs`, and `audio.rs` (`PipeWire` / `cpal` WASAPI & CoreAudio).
+- `crates/acu-daemon/` — JSON-RPC 2.0 server (`acu-daemon`) over UNIX domain sockets / Windows Named Pipes.
+- `crates/acu-cli/` — `acu` CLI, `systemd --user`-aware lifecycle manager, Hyprland shortcut manager, and `acu doctor`.
+- `crates/acu-mcp/` — Zero-SDK native MCP stdio server (`acu-mcp`) embedding `plugin/static/control-center.html`.
+- `hud/` — Native C++17 / Qt 6 Quick overlay (`CMakeLists.txt`, `HudController`, `HudLayout`, `OverlayHelper`, `Theme`, `IpcClient`, and QML components).
+- `mcp-app/` & `plugin/` — Vite single-file Control Center web UI and Antigravity plugin bundle.
+- `packaging/` & `pkgbuild/` — Zero-elevation installers (`packaging/linux/`, `packaging/windows/`) and Arch `PKGBUILD`.
+- `tests/` — Offscreen Qt QML test suite (`hud_tests/`).

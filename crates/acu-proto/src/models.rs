@@ -39,18 +39,18 @@ impl SessionState {
 }
 
 pub const MODEL_TIERS: &[(&str, &str)] = &[
-    ("fast", "gemini-4-hydrogen"),
-    ("balanced", "gemini-4-neon"),
+    ("fast", "gemini-3.5-flash-lite"),
+    ("balanced", "gemini-4-hydrogen"),
     ("reasoning", "gemini-4-carbon"),
     ("lite", "gemini-3.5-flash-lite"),
 ];
 
 pub const FALLBACK_CHAIN: &[&str] = &[
+    "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
     "gemini-4-neon",
     "gemini-4-carbon",
     "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
 ];
 
 pub const DEFAULT_LIVE_MODEL: &str = "gemini-4-live";
@@ -78,7 +78,7 @@ pub fn default_thinking_level(model_id: &str) -> Option<&'static str> {
 pub fn resolve_model(tier_or_model: Option<&str>) -> String {
     let raw = tier_or_model.unwrap_or("").trim();
     if raw.is_empty() {
-        return "gemini-4-hydrogen".to_string();
+        return "gemini-3.5-flash-lite".to_string();
     }
     let key = raw.to_ascii_lowercase();
     for (tier, model) in MODEL_TIERS {
@@ -96,7 +96,7 @@ pub fn model_for_tier(tier: &str) -> &'static str {
             return m;
         }
     }
-    "gemini-4-hydrogen"
+    "gemini-3.5-flash-lite"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

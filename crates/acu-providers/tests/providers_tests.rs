@@ -22,11 +22,12 @@ use acu_proto::{
     PlatformBackend, SettingsManager,
 };
 use acu_providers::{
-    build_openai_desktop_tools, extract_json_tool_call_fallback,
-    ping_gemini_interactions_with_base_url, probe_live_ws_with_url, probe_openai_endpoint,
-    prune_old_images, settle_delay_ms_for_action, AdaptiveFrameEncoder, ComputerUseRunner,
-    GeminiInteractionsClient, GeminiLiveSessionManager, InteractionsError, LiveCallbacks,
-    OpenAIChatInteractionAdapter, ParsedStep, RunOptions,
+    build_gemini_fast_tools, build_openai_desktop_tools, extract_json_tool_call_fallback,
+    match_fast_intent, ping_gemini_interactions_with_base_url, probe_live_ws_with_url,
+    probe_openai_endpoint, prune_gemini_old_images, prune_old_images, settle_delay_ms_for_action,
+    thinking_config_for_model, AdaptiveFrameEncoder, ComputerUseRunner,
+    GeminiFastGenerateAdapter, GeminiInteractionsClient, GeminiLiveSessionManager,
+    InteractionsError, LiveCallbacks, OpenAIChatInteractionAdapter, ParsedStep, RunOptions,
 };
 
 // ---------------------------------------------------------------------------
@@ -947,8 +948,9 @@ async fn live_probe_and_session_binary_frames_tools_cancel_barge_in_hibernate() 
 async fn runner_batch_optimization_fallback_safety_yield_and_guide() {
     assert_eq!(settle_delay_ms_for_action("wait"), 0);
     assert_eq!(settle_delay_ms_for_action("take_screenshot"), 0);
-    assert_eq!(settle_delay_ms_for_action("type"), 25);
-    assert_eq!(settle_delay_ms_for_action("click"), 85);
+    assert_eq!(settle_delay_ms_for_action("type"), 12);
+    assert_eq!(settle_delay_ms_for_action("hotkey"), 12);
+    assert_eq!(settle_delay_ms_for_action("click"), 40);
 
     let tmp = tempfile::tempdir().unwrap();
     let audit = Arc::new(AuditLogger::new(Some(tmp.path().join("audit"))).unwrap());
@@ -962,13 +964,13 @@ async fn runner_batch_optimization_fallback_safety_yield_and_guide() {
         let n = cn.fetch_add(1, Ordering::SeqCst);
         match n {
             0 => {
-                // First model gets 429 -> fallback to gemini-4-neon
-                assert_eq!(req["model"], "gemini-4-hydrogen");
+                // First model gets 429 -> fallback to gemini-4-hydrogen
+                assert_eq!(req["model"], "gemini-3.5-flash-lite");
                 (429, "Too Many Requests".to_string(), vec![], "RESOURCE_EXHAUSTED".to_string())
             }
             1 => {
                 // Second model returns a batch of 2 actions
-                assert_eq!(req["model"], "gemini-4-neon");
+                assert_eq!(req["model"], "gemini-4-hydrogen");
                 (
                     200,
                     "OK".to_string(),
@@ -1028,7 +1030,7 @@ async fn runner_batch_optimization_fallback_safety_yield_and_guide() {
     assert_eq!(res.status, "completed");
     assert_eq!(res.summary, "Batch done");
     assert_eq!(res.steps_executed, 2);
-    assert_eq!(res.active_model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(res.active_model.as_deref(), Some("gemini-4-hydrogen"));
     // Multi-action batch optimization: 1 initial + 1 trailing verification capture = 2 (NOT 3!)
     assert_eq!(backend.captures.load(Ordering::SeqCst), 2);
     assert_eq!(backend.virtual_created.load(Ordering::SeqCst), 1);
@@ -1201,4 +1203,435 @@ async fn runner_batch_optimization_fallback_safety_yield_and_guide() {
     assert_eq!(r_g.steps_executed, 1);
     assert!(ann_seen.load(Ordering::SeqCst));
     assert!(fake_g.recorded_actions().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fast-path intent router, GeminiFastGenerateAdapter, & Live quick tools
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fast_intent_matches_unambiguous_actions_and_enforces_safety() {
+    // Hyprland / Linux workspace 1..10
+    let w4 = match_fast_intent("Switch to virtual desktop 4", "Hyprland").unwrap();
+    assert_eq!(w4.action, "hotkey");
+    assert_eq!(w4.args["keys"], json!(["super", "4"]));
+
+    let w10 = match_fast_intent("workspace 10", "Hyprland").unwrap();
+    assert_eq!(w10.args["keys"], json!(["super", "0"]));
+
+    // Windows MUST NOT map numbered desktops to Win+num (launches taskbar apps)
+    assert!(match_fast_intent("switch to virtual desktop 4", "Windows").is_none());
+    let w_next = match_fast_intent("next virtual desktop", "Windows").unwrap();
+    assert_eq!(w_next.args["keys"], json!(["ctrl", "super", "right"]));
+
+    // macOS clipboard uses cmd
+    let mac_copy = match_fast_intent("copy", "macOS").unwrap();
+    assert_eq!(mac_copy.args["keys"], json!(["cmd", "c"]));
+
+    // Single key press, scroll, quoted typing
+    let esc = match_fast_intent("Press escape", "Hyprland").unwrap();
+    assert_eq!(esc.action, "press_key");
+    assert_eq!(esc.args["key"], "escape");
+
+    let scr = match_fast_intent("scroll down a little", "Hyprland").unwrap();
+    assert_eq!(scr.action, "scroll");
+    assert_eq!(scr.args["direction"], "down");
+    assert_eq!(scr.args["magnitude_in_pixels"], 220);
+
+    let typ = match_fast_intent("type \"hello world\" and press enter", "Hyprland").unwrap();
+    assert_eq!(typ.action, "type");
+    assert_eq!(typ.args["text"], "hello world");
+    assert_eq!(typ.args["press_enter"], true);
+
+    // Ambiguous / visually grounded / multi-step goals MUST fall through to LLM
+    for goal in [
+        "Click the Start Voice button",
+        "Open Chrome and go to github.com",
+        "Switch to workspace 2 and open terminal",
+        "type hello without quotes",
+    ] {
+        assert!(match_fast_intent(goal, "Hyprland").is_none(), "should fall through: {goal}");
+    }
+
+    // Runner executes fast-path with 0 screenshots and 0 HTTP calls
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(AuditLogger::new(Some(tmp.path().join("audit"))).unwrap());
+    let settings = Arc::new(SettingsManager::new(Some(tmp.path().join("settings.json"))));
+    let fake = FakeDesktopBackend::new();
+    let counting = Arc::new(CountingBackend::new(fake.clone()));
+    let runner = ComputerUseRunner::new(
+        counting.clone(),
+        audit.clone(),
+        settings.clone(),
+        None,
+        None,
+    );
+    let r = runner
+        .execute("switch to workspace 3", RunOptions::default())
+        .await;
+    assert_eq!(r.status, "completed");
+    assert_eq!(r.active_model.as_deref(), Some("local-fast-intent"));
+    assert_eq!(r.steps_executed, 1);
+    assert_eq!(counting.captures.load(Ordering::SeqCst), 0);
+
+    // SafetyGatekeeper STILL yields on sensitive windows for fast-path intents
+    let fake_vault = FakeDesktopBackend::new();
+    fake_vault.set_active_window(ActiveWindowInfo {
+        title: "1Password".to_string(),
+        app_class: "1password".to_string(),
+        ..Default::default()
+    });
+    let runner_vault = ComputerUseRunner::new(
+        Arc::new(fake_vault.clone()),
+        audit.clone(),
+        settings.clone(),
+        None,
+        None,
+    );
+    let rv = runner_vault
+        .execute("type \"secret\"", RunOptions::default())
+        .await;
+    assert_eq!(rv.status, "yielded");
+    assert!(fake_vault.recorded_actions().is_empty());
+
+    // SafetyGatekeeper STILL confirms destructive terminal typing on fast-path intents
+    let fake_term = FakeDesktopBackend::new();
+    fake_term.set_active_window(ActiveWindowInfo {
+        title: "Terminal".to_string(),
+        app_class: "foot".to_string(),
+        ..Default::default()
+    });
+    let asked_confirm = Arc::new(AtomicBool::new(false));
+    let asked_c = asked_confirm.clone();
+    let runner_term = ComputerUseRunner::new(
+        Arc::new(fake_term.clone()),
+        audit,
+        settings,
+        Some(Arc::new(move |_| {
+            asked_c.store(true, Ordering::SeqCst);
+            Box::pin(async { false })
+        })),
+        None,
+    );
+    let rt = runner_term
+        .execute("type \"sudo rm -rf /\"", RunOptions::default())
+        .await;
+    assert_eq!(rt.status, "paused_by_user");
+    assert!(asked_confirm.load(Ordering::SeqCst));
+    assert!(fake_term.recorded_actions().is_empty());
+}
+
+#[tokio::test]
+async fn gemini_fast_single_turn_done_thought_signature_and_guide() {
+    assert_eq!(
+        thinking_config_for_model("gemini-3.5-flash-lite"),
+        Some(json!({ "thinkingLevel": "MINIMAL" }))
+    );
+    assert_eq!(
+        thinking_config_for_model("gemini-4-hydrogen"),
+        Some(json!({ "thinkingLevel": "LOW" }))
+    );
+    assert!(!build_gemini_fast_tools(false).is_empty());
+    assert_eq!(
+        build_gemini_fast_tools(true)[0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Image pruning keeps latest 2 inlineData parts
+    let mut contents = vec![
+        json!({"role":"user","parts":[{"inlineData":{"mimeType":"image/jpeg","data":"1"}}]}),
+        json!({"role":"user","parts":[{"inlineData":{"mimeType":"image/jpeg","data":"2"}}]}),
+        json!({"role":"user","parts":[{"inlineData":{"mimeType":"image/jpeg","data":"3"}}]}),
+    ];
+    prune_gemini_old_images(&mut contents, 2);
+    assert_eq!(contents[0]["parts"][0]["text"], "[previous screenshot omitted]");
+    assert!(contents[1]["parts"][0].get("inlineData").is_some());
+    assert!(contents[2]["parts"][0].get("inlineData").is_some());
+
+    // 1. Single-turn done=true: MUST make only 1 HTTP POST and capture only 1 screenshot
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = hits.clone();
+    let fast_base = spawn_http_mock(move |_m, path, _h, body| {
+        hits_c.fetch_add(1, Ordering::SeqCst);
+        assert!(path.contains(":generateContent"));
+        let req: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(req["generationConfig"]["mediaResolution"], "MEDIA_RESOLUTION_MEDIUM");
+        assert_eq!(req["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MINIMAL");
+        (
+            200,
+            "OK".to_string(),
+            vec![],
+            json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "internal thought", "thought": true},
+                            {
+                                "functionCall": {
+                                    "id": "fc-1",
+                                    "name": "click",
+                                    "args": {"x": 779, "y": 943, "intent": "Click Start Voice", "done": true}
+                                },
+                                "thoughtSignature": "sig-abc"
+                            }
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(AuditLogger::new(Some(tmp.path().join("audit"))).unwrap());
+    let settings = Arc::new(SettingsManager::new(Some(tmp.path().join("settings.json"))));
+    let fake = FakeDesktopBackend::new();
+    let counting = Arc::new(CountingBackend::new(fake));
+    let runner = ComputerUseRunner::new(
+        counting.clone(),
+        audit.clone(),
+        settings.clone(),
+        None,
+        None,
+    )
+    .with_fast_generate_base_url(&fast_base)
+    .with_api_key("k");
+
+    let res = runner
+        .execute("Click Start Voice button", RunOptions::default())
+        .await;
+    assert_eq!(res.status, "completed");
+    assert_eq!(res.steps_executed, 1);
+    assert_eq!(res.summary, "Click Start Voice");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(counting.captures.load(Ordering::SeqCst), 1);
+
+    // 2. Multi-turn done=false preserves thoughtSignature verbatim and filters thought text
+    let seen_second = Arc::new(Mutex::new(None::<Value>));
+    let seen_second_c = seen_second.clone();
+    let turn_idx = Arc::new(AtomicUsize::new(0));
+    let turn_idx_c = turn_idx.clone();
+    let multi_base = spawn_http_mock(move |_m, _p, _h, body| {
+        let req: Value = serde_json::from_str(&body).unwrap();
+        let n = turn_idx_c.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            (
+                200,
+                "OK".to_string(),
+                vec![],
+                json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "secret reasoning", "thought": true},
+                                {
+                                    "functionCall": {"id": "c1", "name": "click", "args": {"x": 100, "y": 200, "done": false}},
+                                    "thoughtSignature": "preserve-me-123"
+                                }
+                            ]
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+        } else {
+            *seen_second_c.lock().unwrap() = Some(req);
+            (
+                200,
+                "OK".to_string(),
+                vec![],
+                json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "All finished."}]
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+        }
+    })
+    .await;
+
+    let mut adapter = GeminiFastGenerateAdapter::new("k", Some(&multi_base), 10.0, 2).unwrap();
+    let r1 = adapter
+        .create_turn(
+            "gemini-3.5-flash-lite",
+            Some("sys"),
+            &json!([{"type":"text","text":"go"}]),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.model_output_text(), "");
+    assert_eq!(r1.function_calls()[0].name, "click");
+    let r2 = adapter
+        .create_turn(
+            "gemini-3.5-flash-lite",
+            None,
+            &json!([{"type":"function_result","name":"click","call_id":"c1","result":[{"type":"text","text":"{\"ok\":true}"}]}]),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.model_output_text(), "All finished.");
+    let sent_second = seen_second.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        sent_second["contents"][1]["parts"][1]["thoughtSignature"],
+        "preserve-me-123"
+    );
+
+    // 3. Single-turn Guidance Mode skips follow-up call
+    let guide_hits = Arc::new(AtomicUsize::new(0));
+    let gh_c = guide_hits.clone();
+    let guide_base = spawn_http_mock(move |_m, _p, _h, _b| {
+        gh_c.fetch_add(1, Ordering::SeqCst);
+        (
+            200,
+            "OK".to_string(),
+            vec![],
+            json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "id": "ga1",
+                                "name": "annotate_screen",
+                                "args": {
+                                    "annotations": [{"kind":"highlight_box","x":10,"y":20}],
+                                    "summary": "Save is highlighted in the top left."
+                                }
+                            }
+                        }]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+    })
+    .await;
+    let runner_g = ComputerUseRunner::new(
+        Arc::new(FakeDesktopBackend::new()),
+        audit,
+        settings,
+        None,
+        None,
+    )
+    .with_fast_generate_base_url(&guide_base)
+    .with_api_key("k");
+    let rg = runner_g
+        .execute(
+            "where is save?",
+            RunOptions {
+                mode: "guide".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(rg.status, "completed");
+    assert_eq!(rg.summary, "Save is highlighted in the top left.");
+    assert_eq!(guide_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn live_quick_tools_dispatch_directly() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}/live");
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Value>();
+    let cmd_rx = Arc::new(tokio::sync::Mutex::new(cmd_rx));
+    let seen_out = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_out_c = seen_out.clone();
+
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await {
+            let ws = accept_hdr_async(tcp, |_req: &Request, resp: Response| Ok(resp))
+                .await
+                .unwrap();
+            let (mut write, mut read) = ws.split();
+            let _ = read.next().await;
+            let _ = write
+                .send(Message::Text(json!({"setupComplete":{}}).to_string().into()))
+                .await;
+            loop {
+                let mut rx = cmd_rx.lock().await;
+                tokio::select! {
+                    biased;
+                    cmd = rx.recv() => {
+                        drop(rx);
+                        if let Some(v) = cmd {
+                            if write.send(Message::Text(v.to_string().into())).await.is_err() { break; }
+                        } else { break; }
+                    }
+                    inc = read.next() => {
+                        drop(rx);
+                        match inc {
+                            Some(Ok(Message::Text(t))) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
+                                    seen_out_c.lock().unwrap().push(v);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let actions = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let actions_c = actions.clone();
+    let callbacks = LiveCallbacks {
+        on_quick_action: Some(Arc::new(move |kind, args| {
+            actions_c.lock().unwrap().push((kind.clone(), args.clone()));
+            Box::pin(async move { json!({"executed": true, "kind": kind}) })
+        })),
+        ..Default::default()
+    };
+    let mgr = GeminiLiveSessionManager::new(
+        Arc::new(FakeDesktopBackend::new()),
+        Arc::new(MemoryAudioBackend::new()),
+        "gemini-4-live",
+        callbacks,
+    )
+    .with_ws_url_and_key(&ws_url, "k");
+
+    mgr.start(true, "focused", false).await.unwrap();
+    cmd_tx
+        .send(json!({
+            "toolCall": {
+                "functionCalls": [
+                    {"id": "q1", "name": "quick_click", "args": {"x": 200, "y": 300, "button": "double", "reason": "open file"}},
+                    {"id": "q2", "name": "quick_type", "args": {"text": "hello", "press_enter": true}},
+                    {"id": "q3", "name": "quick_press_key", "args": {"key": "escape"}},
+                    {"id": "q4", "name": "quick_scroll", "args": {"direction": "down", "magnitude_in_pixels": 500}}
+                ]
+            }
+        }))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let recorded = actions.lock().unwrap().clone();
+    assert!(recorded.iter().any(|(k, a)| k == "double_click" && a["x"] == 200 && a["y"] == 300));
+    assert!(recorded.iter().any(|(k, a)| k == "type" && a["text"] == "hello" && a["press_enter"] == true));
+    assert!(recorded.iter().any(|(k, a)| k == "press_key" && a["key"] == "escape"));
+    assert!(recorded.iter().any(|(k, a)| k == "scroll" && a["direction"] == "down" && a["magnitude_in_pixels"] == 500));
+
+    let out = seen_out.lock().unwrap();
+    for id in ["q1", "q2", "q3", "q4"] {
+        assert!(out.iter().any(|m| {
+            let fr = m.pointer("/tool_response/functionResponses/0");
+            fr.and_then(|v| v["id"].as_str()) == Some(id)
+                && fr.and_then(|v| v["scheduling"].as_str()) == Some("WHEN_IDLE")
+        }), "missing WHEN_IDLE response for {id}");
+    }
+    let _ = mgr.stop().await;
 }

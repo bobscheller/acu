@@ -10,6 +10,14 @@ else
   PROJECT_ROOT="$(cd "${PLUGIN_DIR}/.." && pwd)"
 fi
 
+if [[ -x "${PLUGIN_DIR}/bin/acu-mcp-bin" ]]; then
+  exec "${PLUGIN_DIR}/bin/acu-mcp-bin" "$@"
+fi
+
+if [[ -x "${HOME}/.local/bin/acu-mcp" ]]; then
+  exec "${HOME}/.local/bin/acu-mcp" "$@"
+fi
+
 if [[ -x "/usr/bin/acu-mcp" ]]; then
   exec "/usr/bin/acu-mcp" "$@"
 fi
@@ -22,5 +30,5 @@ if command -v acu-mcp >/dev/null 2>&1; then
   exec "$(command -v acu-mcp)" "$@"
 fi
 
-echo "acu-mcp binary not found. Install the acu package or run ./bin/build." >&2
+echo "acu-mcp binary not found. Install the acu release bundle, Arch package, or run ./bin/build." >&2
 exit 1

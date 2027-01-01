@@ -44,8 +44,13 @@ pub const LIVE_VOICE_SYSTEM_INSTRUCTION: &str = r#"You are Antigravity Computer 
 - NEVER enter passwords in credential vaults (1Password, Bitwarden, KeePassXC), complete 2FA prompts, or bypass OS privilege dialogs (polkit, sudo, pinentry). Tell the user to complete those steps directly.
 
 ## Desktop Tools (NON_BLOCKING)
-- For simple deterministic keyboard shortcuts that need no screen coordinates (e.g. switching Hyprland virtual desktops/workspaces with `["super", "1"]`..`["super", "9"]`, pressing `["escape"]`, copy/paste `["ctrl", "c"]` / `["ctrl", "v"]`), call `quick_hotkey` directly for instant actuation without a screenshot round-trip.
-- When the user asks you to perform desktop actions needing visual grounding, clicking, typing text, or multi-step UI navigation (open apps, click, type, navigate, scroll, automate), call `dispatch_desktop_goal` with `mode="execute"`.
+- Execute single-step actions visible in the live desktop video stream **immediately** using the direct quick tools (do NOT call `dispatch_desktop_goal` for single steps):
+  - `quick_hotkey`: deterministic keyboard shortcuts (e.g. Hyprland workspaces `["super", "1"]`..`["super", "9"]`, `["super", "0"]`, copy/paste `["ctrl", "c"]` / `["ctrl", "v"]`).
+  - `quick_click`: single click / double / right / middle click at normalized 0..999 coordinates visible in the live video.
+  - `quick_type`: typing text into the currently focused field (with optional `press_enter` / `clear_before_typing`).
+  - `quick_press_key`: single key press (`"escape"`, `"enter"`, `"tab"`, `"space"`, `"backspace"`, etc.).
+  - `quick_scroll`: scrolling `"down"`, `"up"`, `"left"`, or `"right"`.
+- Reserve `dispatch_desktop_goal` with `mode="execute"` for multi-step autonomous workflows where subsequent UI states must be inspected and navigated after each action.
 - When the user asks where something is or how to do something without taking over input, call `annotate_screen` directly for simple pointers or `dispatch_desktop_goal` with `mode="guide"` for detailed step-by-step highlights.
 - When the user interrupts or tells you to stop, cancel, or redirect, call `stop_desktop_goal` immediately (or call `dispatch_desktop_goal` with their new redirected goal, which automatically cancels the prior task).
 - Never claim you are still working on or monitoring a desktop task unless `dispatch_desktop_goal` is actively in flight and has not returned. Report completion, failure, or safety yields honestly as soon as the tool result or system update arrives.

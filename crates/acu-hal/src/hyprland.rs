@@ -86,12 +86,15 @@ fn hypr_socket_path() -> Result<PathBuf> {
         .join(".socket.sock"))
 }
 
+const DISPLAYS_CACHE_TTL: Duration = Duration::from_millis(2000);
+
 struct SharedState {
     hooks: BackendHooks,
     override_cb: Option<OverrideHook>,
     expected_global_pos: Option<(f64, f64)>,
     grace_until: Option<Instant>,
     last_escape: Option<Instant>,
+    displays_cache: Option<(Instant, Vec<DisplayInfo>)>,
     #[cfg(target_os = "linux")]
     wl_input: Option<Arc<WaylandVirtualInput>>,
 }
@@ -104,6 +107,7 @@ impl Default for SharedState {
             expected_global_pos: None,
             grace_until: None,
             last_escape: None,
+            displays_cache: None,
             #[cfg(target_os = "linux")]
             wl_input: None,
         }
@@ -219,6 +223,19 @@ impl HyprlandBackend {
         target_y: i32,
         steps: usize,
     ) -> Result<()> {
+        // Fast path: warp directly with zero cursor-position IPC query and zero sleep.
+        if steps <= 1 {
+            self.record_synthetic_move(display, target_x, target_y, DEFAULT_GRACE);
+            wl.pointer_move_abs(
+                &display.name,
+                target_x,
+                target_y,
+                display.logical_width,
+                display.logical_height,
+            )?;
+            return Ok(());
+        }
+
         let existing = self.lock_state().expected_global_pos;
         let (start_x, start_y) = if let Some((gx, gy)) = existing {
             ((gx - display.x as f64).round() as i32, (gy - display.y as f64).round() as i32)
@@ -233,7 +250,7 @@ impl HyprlandBackend {
         };
 
         let dist = ((target_x - start_x) as f64).hypot((target_y - start_y) as f64);
-        if dist < 4.0 || steps <= 1 {
+        if dist < 4.0 {
             self.record_synthetic_move(display, target_x, target_y, DEFAULT_GRACE);
             wl.pointer_move_abs(
                 &display.name,
@@ -307,7 +324,8 @@ impl HyprlandBackend {
         let mut cmd = Command::new("grim");
         cmd.arg("-o").arg(&display.name);
         if want_jpeg {
-            cmd.args(["-t", "jpeg", "-q", "85", "-"]);
+            // Never pass `grim -s`: empirically ~4x slower on Hyprland than full capture + Rust resize.
+            cmd.args(["-t", "jpeg", "-q", "70", "-"]);
         } else {
             cmd.args(["-t", "ppm", "-"]);
         }
@@ -332,6 +350,14 @@ impl PlatformBackend for HyprlandBackend {
     }
 
     async fn list_displays(&self) -> Result<Vec<DisplayInfo>> {
+        {
+            let st = self.lock_state();
+            if let Some((cached_at, ref list)) = st.displays_cache {
+                if cached_at.elapsed() < DISPLAYS_CACHE_TTL {
+                    return Ok(list.clone());
+                }
+            }
+        }
         let raw = self.hypr_ipc("j/monitors").await?;
         let items: Vec<Value> =
             serde_json::from_str(&raw).context("Failed to parse Hyprland j/monitors JSON")?;
@@ -377,6 +403,7 @@ impl PlatformBackend for HyprlandBackend {
                 name,
             });
         }
+        self.lock_state().displays_cache = Some((Instant::now(), displays.clone()));
         Ok(displays)
     }
 
@@ -490,7 +517,7 @@ impl PlatformBackend for HyprlandBackend {
                 let (px, py) =
                     denormalize_point(Self::arg_f64(args, "x")?, Self::arg_f64(args, "y")?, display);
                 self.emit_cursor("move", px, py, display).await;
-                self.smooth_move(&wl, display, px, py, 2).await?;
+                self.smooth_move(&wl, display, px, py, 1).await?;
                 if self.override_triggered.load(Ordering::SeqCst) {
                     return Ok(ActionReceipt {
                         action: action.to_string(),
@@ -516,12 +543,12 @@ impl PlatformBackend for HyprlandBackend {
                     "mouse_up" => wl.pointer_button(&display.name, BTN_LEFT, false)?,
                     "right_click" => {
                         wl.pointer_button(&display.name, BTN_RIGHT, true)?;
-                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        tokio::time::sleep(Duration::from_millis(4)).await;
                         wl.pointer_button(&display.name, BTN_RIGHT, false)?;
                     }
                     "middle_click" => {
                         wl.pointer_button(&display.name, BTN_MIDDLE, true)?;
-                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        tokio::time::sleep(Duration::from_millis(4)).await;
                         wl.pointer_button(&display.name, BTN_MIDDLE, false)?;
                     }
                     _ => {
@@ -542,10 +569,10 @@ impl PlatformBackend for HyprlandBackend {
                                 });
                             }
                             wl.pointer_button(&display.name, BTN_LEFT, true)?;
-                            tokio::time::sleep(Duration::from_millis(12)).await;
+                            tokio::time::sleep(Duration::from_millis(4)).await;
                             wl.pointer_button(&display.name, BTN_LEFT, false)?;
                             if idx + 1 < repeats {
-                                tokio::time::sleep(Duration::from_millis(45)).await;
+                                tokio::time::sleep(Duration::from_millis(25)).await;
                             }
                         }
                     }
@@ -570,7 +597,7 @@ impl PlatformBackend for HyprlandBackend {
                     display,
                 );
                 self.emit_cursor("move", sx, sy, display).await;
-                self.smooth_move(&wl, display, sx, sy, 2).await?;
+                self.smooth_move(&wl, display, sx, sy, 1).await?;
                 if self.override_triggered.load(Ordering::SeqCst) {
                     return Ok(ActionReceipt {
                         action: action.to_string(),
@@ -582,9 +609,9 @@ impl PlatformBackend for HyprlandBackend {
                 }
                 self.emit_cursor("click", sx, sy, display).await;
                 wl.pointer_button(&display.name, BTN_LEFT, true)?;
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
                 self.emit_cursor("move", ex, ey, display).await;
-                self.smooth_move(&wl, display, ex, ey, 10).await?;
+                self.smooth_move(&wl, display, ex, ey, 6).await?;
                 wl.pointer_button(&display.name, BTN_LEFT, false)?;
                 let mut details = HashMap::new();
                 details.insert("start".to_string(), json!([sx, sy]));
@@ -601,7 +628,7 @@ impl PlatformBackend for HyprlandBackend {
                 let (px, py) =
                     denormalize_point(Self::arg_f64(args, "x")?, Self::arg_f64(args, "y")?, display);
                 self.emit_cursor("move", px, py, display).await;
-                self.smooth_move(&wl, display, px, py, 2).await?;
+                self.smooth_move(&wl, display, px, py, 1).await?;
                 self.emit_cursor("scroll", px, py, display).await;
 
                 let direction = args
@@ -633,7 +660,7 @@ impl PlatformBackend for HyprlandBackend {
                         });
                     }
                     wl.pointer_scroll(&display.name, axis, per_step_px, sign)?;
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    tokio::time::sleep(Duration::from_millis(4)).await;
                 }
                 Ok(ActionReceipt {
                     action: action.to_string(),
@@ -919,6 +946,7 @@ impl PlatformBackend for HyprlandBackend {
         self.hypr_ipc(&format!("output create headless {name}")).await?;
         self.hypr_ipc(&format!("keyword monitor {name},{mode},auto,1"))
             .await?;
+        self.lock_state().displays_cache = None;
         tokio::time::sleep(Duration::from_millis(250)).await;
 
         #[cfg(target_os = "linux")]
@@ -941,6 +969,7 @@ impl PlatformBackend for HyprlandBackend {
     async fn remove_virtual_display(&self, name: &str) -> Result<()> {
         validate_virtual_display_name(name)?;
         let _ = self.hypr_ipc(&format!("output remove {name}")).await;
+        self.lock_state().displays_cache = None;
         #[cfg(target_os = "linux")]
         {
             let wl = self.lock_state().wl_input.clone();

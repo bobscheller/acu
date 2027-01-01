@@ -23,13 +23,16 @@ use acu_proto::{
     FALLBACK_CHAIN,
 };
 
+use crate::fast_intent::match_fast_intent;
+use crate::gemini_fast::GeminiFastGenerateAdapter;
 use crate::gemini_interactions::{
     GeminiInteractionsClient, InteractionResponse, InteractionsError,
     DEFAULT_INTERACTIONS_BASE_URL,
 };
 use crate::openai_compat::OpenAIChatInteractionAdapter;
 
-pub const DEFAULT_CAPTURE_LONG_EDGE: u32 = 1280;
+pub const DEFAULT_CAPTURE_LONG_EDGE: u32 = 1024;
+pub const DEFAULT_CAPTURE_JPEG_QUALITY: u8 = 72;
 pub const VIRTUAL_DISPLAY_NAME: &str = "ACU-Virtual";
 pub const VIRTUAL_DISPLAY_MODE: &str = "1920x1080@60";
 
@@ -75,8 +78,9 @@ impl Default for RunOptions {
 pub fn settle_delay_ms_for_action(action: &str) -> u64 {
     match action {
         "wait" | "take_screenshot" => 0,
-        "move" | "type" | "key_down" | "key_up" | "mouse_down" | "mouse_up" => 25,
-        _ => 85,
+        "move" | "type" | "press_key" | "hotkey" | "key_down" | "key_up" | "mouse_down"
+        | "mouse_up" => 12,
+        _ => 40,
     }
 }
 
@@ -95,6 +99,7 @@ fn candidate_models(requested: &str, allow_fallback: bool) -> Vec<String> {
 
 enum TurnBackend {
     Gemini(GeminiInteractionsClient),
+    GeminiFast(GeminiFastGenerateAdapter),
     OpenAI(OpenAIChatInteractionAdapter),
 }
 
@@ -107,6 +112,7 @@ pub struct ComputerUseRunner {
     confirm_cb: Option<ConfirmCallback>,
     on_event: Option<RunnerEventCallback>,
     interactions_base_url: String,
+    fast_generate_base_url: Option<String>,
     explicit_api_key: Option<String>,
     request_timeout_s: f64,
     abort_flag: Arc<AtomicBool>,
@@ -130,6 +136,7 @@ impl ComputerUseRunner {
             confirm_cb,
             on_event,
             interactions_base_url: DEFAULT_INTERACTIONS_BASE_URL.to_string(),
+            fast_generate_base_url: None,
             explicit_api_key: None,
             request_timeout_s: 20.0,
             abort_flag: Arc::new(AtomicBool::new(false)),
@@ -140,6 +147,11 @@ impl ComputerUseRunner {
 
     pub fn with_interactions_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.interactions_base_url = base_url.into().trim().trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn with_fast_generate_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.fast_generate_base_url = Some(base_url.into().trim().trim_end_matches('/').to_string());
         self
     }
 
@@ -240,12 +252,30 @@ or configure ~/.config/gemini-api/config.yaml."
         let _ = self
             .audit
             .log("api_client_init", &json!({ "key_source": source }), false);
+        let candidates = candidate_models(&resolved_model, allow_fallback);
+        if let Some(fast_base) = &self.fast_generate_base_url {
+            let adapter = GeminiFastGenerateAdapter::new(
+                api_key,
+                Some(fast_base.as_str()),
+                self.request_timeout_s,
+                2,
+            )?;
+            return Ok((TurnBackend::GeminiFast(adapter), resolved_model, candidates));
+        }
+        if self.interactions_base_url == DEFAULT_INTERACTIONS_BASE_URL {
+            let adapter = GeminiFastGenerateAdapter::new(
+                api_key,
+                Some(DEFAULT_INTERACTIONS_BASE_URL),
+                self.request_timeout_s,
+                2,
+            )?;
+            return Ok((TurnBackend::GeminiFast(adapter), resolved_model, candidates));
+        }
         let client = GeminiInteractionsClient::new(
             api_key,
             Some(&self.interactions_base_url),
             self.request_timeout_s,
         )?;
-        let candidates = candidate_models(&resolved_model, allow_fallback);
         Ok((TurnBackend::Gemini(client), resolved_model, candidates))
     }
 
@@ -269,6 +299,11 @@ or configure ~/.config/gemini-api/config.yaml."
                         system_instruction,
                         previous_interaction_id,
                     )
+                    .await
+            }
+            TurnBackend::GeminiFast(adapter) => {
+                adapter
+                    .create_turn(model, system_instruction, &input_payload, guide_only)
                     .await
             }
             TurnBackend::OpenAI(adapter) => adapter
@@ -400,8 +435,192 @@ or configure ~/.config/gemini-api/config.yaml."
         }
     }
 
+    async fn try_fast_intent(&self, goal: &str, opts: &RunOptions) -> Option<TaskResult> {
+        if opts.virtual_desktop {
+            return None;
+        }
+        let fi = match_fast_intent(goal, self.backend.platform_name())?;
+        let (disp_res, win_res) = tokio::join!(
+            self.backend.resolve_display(&opts.display_id),
+            self.backend.get_active_window(),
+        );
+        let target_display = match disp_res {
+            Ok(d) => d,
+            Err(_) => return None,
+        };
+        let active_window = win_res.ok();
+        let (is_sensitive, _) = self
+            .gatekeeper
+            .is_sensitive_window(active_window.as_ref());
+        let verdict = self
+            .gatekeeper
+            .evaluate(&fi.action, &fi.args, active_window.as_ref());
+        let intent = fi
+            .args
+            .get("intent")
+            .and_then(Value::as_str)
+            .unwrap_or(&fi.summary)
+            .to_string();
+
+        self.emit(
+            "intent",
+            json!({
+                "turn": 1,
+                "action": fi.action,
+                "intent": intent,
+                "args": fi.args,
+                "fast_path": true,
+            }),
+        )
+        .await;
+        let _ = self.audit.log(
+            "action_eval",
+            &json!({
+                "turn": 1,
+                "action": fi.action,
+                "intent": intent,
+                "args": fi.args,
+                "verdict": verdict.action,
+                "category": verdict.category,
+                "fast_path": true,
+                "window": active_window.as_ref().map(|w| w.app_class.as_str()).unwrap_or(""),
+            }),
+            is_sensitive,
+        );
+
+        match verdict.action.as_str() {
+            "yield" => {
+                let _ = self.backend.release_all_inputs().await;
+                self.emit(
+                    "state",
+                    json!({
+                        "state": SessionState::PausedByUser.as_str(),
+                        "reason": verdict.reason,
+                        "category": verdict.category,
+                    }),
+                )
+                .await;
+                return Some(TaskResult {
+                    status: "yielded".to_string(),
+                    summary: verdict.reason,
+                    steps_executed: 0,
+                    interaction_id: None,
+                    yield_category: Some(verdict.category),
+                    error: None,
+                    active_model: Some("local-fast-intent".to_string()),
+                });
+            }
+            "block" => {
+                let _ = self.backend.release_all_inputs().await;
+                self.emit(
+                    "state",
+                    json!({
+                        "state": SessionState::Stopped.as_str(),
+                        "reason": verdict.reason,
+                    }),
+                )
+                .await;
+                return Some(TaskResult {
+                    status: "blocked".to_string(),
+                    summary: verdict.reason,
+                    steps_executed: 0,
+                    interaction_id: None,
+                    yield_category: None,
+                    error: None,
+                    active_model: Some("local-fast-intent".to_string()),
+                });
+            }
+            "confirm" => {
+                let req = ConfirmationRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    action: fi.action.clone(),
+                    intent: intent.clone(),
+                    reason: verdict.reason.clone(),
+                    category: verdict.category.clone(),
+                    arguments: fi.args.clone(),
+                };
+                self.emit(
+                    "state",
+                    json!({
+                        "state": SessionState::AwaitingConfirmation.as_str(),
+                        "confirmation": {
+                            "request_id": req.request_id,
+                            "action": req.action,
+                            "intent": req.intent,
+                            "reason": req.reason,
+                            "category": req.category,
+                        },
+                    }),
+                )
+                .await;
+                let approved = match &self.confirm_cb {
+                    Some(cb) => cb(req).await,
+                    None => false,
+                };
+                if !approved || self.abort_flag.load(Ordering::SeqCst) {
+                    let _ = self.backend.release_all_inputs().await;
+                    return Some(TaskResult {
+                        status: "paused_by_user".to_string(),
+                        summary: format!("Confirmation denied for {}: {}", fi.action, verdict.reason),
+                        steps_executed: 0,
+                        interaction_id: None,
+                        yield_category: None,
+                        error: None,
+                        active_model: Some("local-fast-intent".to_string()),
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        if let Err(err) = self
+            .backend
+            .actuate(&fi.action, &fi.args, &target_display)
+            .await
+        {
+            let _ = self.audit.log(
+                "fast_intent_error",
+                &json!({ "action": fi.action, "error": err.to_string() }),
+                false,
+            );
+            return None;
+        }
+
+        self.emit(
+            "state",
+            json!({
+                "state": SessionState::Idle.as_str(),
+                "summary": fi.summary,
+            }),
+        )
+        .await;
+        let _ = self.audit.log(
+            "task_complete",
+            &json!({
+                "summary": fi.summary,
+                "steps_executed": 1,
+                "model": "local-fast-intent",
+                "fast_path": true,
+            }),
+            false,
+        );
+        Some(TaskResult {
+            status: "completed".to_string(),
+            summary: fi.summary,
+            steps_executed: 1,
+            interaction_id: None,
+            yield_category: None,
+            error: None,
+            active_model: Some("local-fast-intent".to_string()),
+        })
+    }
+
     async fn run_execute(&self, goal: &str, opts: RunOptions) -> TaskResult {
         self.clear_abort();
+
+        if let Some(fast_res) = self.try_fast_intent(goal, &opts).await {
+            return fast_res;
+        }
 
         let (mut turn_backend, requested_model, candidates) =
             match self.build_turn_backend(&opts.model_tier_or_id, opts.allow_fallback) {
@@ -565,7 +784,7 @@ or configure ~/.config/gemini-api/config.yaml."
                 &target_display.name,
                 DEFAULT_CAPTURE_LONG_EDGE,
                 "jpeg",
-                75,
+                DEFAULT_CAPTURE_JPEG_QUALITY,
                 true,
             )
             .await?;
@@ -912,13 +1131,55 @@ or configure ~/.config/gemini-api/config.yaml."
                 }
                 action_meta.insert("display".to_string(), json!(target_display.name));
 
+                // Single-turn completion: when the final tool call declares `done: true`,
+                // skip the trailing verification screenshot and second LLM round-trip.
+                let action_done = args.get("done").and_then(Value::as_bool).unwrap_or(false);
+                if is_last_call && action_done {
+                    let model_txt = interaction.model_output_text();
+                    let summary = if !model_txt.is_empty() {
+                        model_txt
+                    } else if !intent.is_empty() && intent != fname {
+                        intent.clone()
+                    } else {
+                        format!("Completed {fname}.")
+                    };
+                    self.emit(
+                        "state",
+                        json!({
+                            "state": SessionState::Idle.as_str(),
+                            "summary": summary,
+                        }),
+                    )
+                    .await;
+                    let _ = self.audit.log(
+                        "task_complete",
+                        &json!({
+                            "summary": summary,
+                            "steps_executed": *steps_executed,
+                            "interaction_id": last_interaction_id.clone(),
+                            "model": active_model.clone(),
+                            "single_turn_done": true,
+                        }),
+                        false,
+                    );
+                    return Ok(TaskResult {
+                        status: "completed".to_string(),
+                        summary,
+                        steps_executed: *steps_executed,
+                        interaction_id: last_interaction_id.clone(),
+                        yield_category: None,
+                        error: None,
+                        active_model: Some(active_model.clone()),
+                    });
+                }
+
                 // Multi-action batch optimization: only capture verification screenshot on the
                 // final action of a batch or explicit `take_screenshot`.
                 let should_capture = is_last_call || fname == "take_screenshot";
                 let settle_ms = if should_capture {
                     settle_delay_ms_for_action(fname)
                 } else {
-                    15
+                    10
                 };
                 if settle_ms > 0 && self.sleep_interruptible(Duration::from_millis(settle_ms)).await
                 {
@@ -942,7 +1203,7 @@ or configure ~/.config/gemini-api/config.yaml."
                             &target_display.name,
                             DEFAULT_CAPTURE_LONG_EDGE,
                             "jpeg",
-                            75,
+                            DEFAULT_CAPTURE_JPEG_QUALITY,
                             true,
                         )
                         .await?;
@@ -1169,7 +1430,7 @@ or configure ~/.config/gemini-api/config.yaml."
                 &target_display.name,
                 DEFAULT_CAPTURE_LONG_EDGE,
                 "jpeg",
-                75,
+                DEFAULT_CAPTURE_JPEG_QUALITY,
                 true,
             )
             .await?;
@@ -1200,6 +1461,9 @@ or configure ~/.config/gemini-api/config.yaml."
         let mut all_anns: Vec<Value> = Vec::new();
         let mut function_responses: Vec<Value> = Vec::new();
 
+        let is_gemini_fast = matches!(turn_backend, TurnBackend::GeminiFast(_));
+        let mut tool_summary = String::new();
+
         for fc in interaction.function_calls() {
             if fc.name == "annotate_screen" {
                 let anns = fc
@@ -1208,6 +1472,13 @@ or configure ~/.config/gemini-api/config.yaml."
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                if tool_summary.is_empty() {
+                    if let Some(s) = fc.arguments.get("summary").and_then(Value::as_str) {
+                        if !s.trim().is_empty() {
+                            tool_summary = s.trim().to_string();
+                        }
+                    }
+                }
                 rendered_count += anns.len();
                 let count = anns.len();
                 all_anns.extend(anns);
@@ -1237,7 +1508,16 @@ or configure ~/.config/gemini-api/config.yaml."
             );
         }
 
-        let mut summary = if !function_responses.is_empty() {
+        let mut summary = if is_gemini_fast && !function_responses.is_empty() {
+            let model_txt = interaction.model_output_text();
+            if !tool_summary.is_empty() {
+                tool_summary
+            } else if !model_txt.is_empty() {
+                model_txt
+            } else {
+                format!("Rendered {rendered_count} guidance annotation(s).")
+            }
+        } else if !function_responses.is_empty() {
             let followup = Self::call_turn(
                 turn_backend,
                 active_model,

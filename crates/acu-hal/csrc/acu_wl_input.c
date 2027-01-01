@@ -495,7 +495,8 @@ int acu_wl_type_utf8(acu_wl_ctx_t *ctx, const char *utf8_text, uint32_t delay_us
         return 0;
     }
 
-    uint32_t effective_delay = delay_us >= 2000U ? delay_us : 2000U;
+    uint32_t unicode_delay = delay_us >= 2000U ? delay_us : 2000U;
+    uint32_t ascii_delay = (delay_us > 0U && delay_us <= 1000U) ? delay_us : 400U;
 
     /* Zero-keymap-swap fast path for printable US ASCII, Enter, Tab, Space */
     int all_ascii = ctx->keymap_uploaded;
@@ -515,15 +516,15 @@ int acu_wl_type_utf8(acu_wl_ctx_t *ctx, const char *utf8_text, uint32_t delay_us
                     break;
                 }
                 shift_down = ent.shift ? 1 : 0;
-                usleep(1500);
+                usleep(400);
             }
             uint32_t t = now_ms();
             zwp_virtual_keyboard_v1_key(ctx->kbd, t, ent.evdev_code, WL_KEYBOARD_KEY_STATE_PRESSED);
             wl_display_flush(ctx->display);
-            usleep(1500);
-            zwp_virtual_keyboard_v1_key(ctx->kbd, t + 2, ent.evdev_code, WL_KEYBOARD_KEY_STATE_RELEASED);
+            usleep(350);
+            zwp_virtual_keyboard_v1_key(ctx->kbd, t + 1, ent.evdev_code, WL_KEYBOARD_KEY_STATE_RELEASED);
             wl_display_flush(ctx->display);
-            usleep(effective_delay);
+            usleep(ascii_delay);
         }
         if (shift_down) {
             acu_wl_key_evdev(ctx, KEY_LEFTSHIFT, 0U);
@@ -606,7 +607,7 @@ int acu_wl_type_utf8(acu_wl_ctx_t *ctx, const char *utf8_text, uint32_t delay_us
             zwp_virtual_keyboard_v1_key(ctx->kbd, t, evdev_code, WL_KEYBOARD_KEY_STATE_PRESSED);
             zwp_virtual_keyboard_v1_key(ctx->kbd, t + 1, evdev_code, WL_KEYBOARD_KEY_STATE_RELEASED);
             wl_display_flush(ctx->display);
-            usleep(effective_delay);
+            usleep(unicode_delay);
         }
         wl_display_roundtrip(ctx->display);
         /* Why: Give target Wayland clients 30 ms to process queued key events under the

@@ -13,10 +13,11 @@ use serde_json::json;
 
 #[test]
 fn test_model_resolution_and_thinking_levels() {
-    assert_eq!(resolve_model(Some("fast")), "gemini-4-hydrogen");
-    assert_eq!(resolve_model(Some("balanced")), "gemini-4-neon");
+    assert_eq!(resolve_model(Some("fast")), "gemini-3.5-flash-lite");
+    assert_eq!(resolve_model(Some("balanced")), "gemini-4-hydrogen");
     assert_eq!(resolve_model(Some("reasoning")), "gemini-4-carbon");
     assert_eq!(resolve_model(Some("lite")), "gemini-3.5-flash-lite");
+    assert_eq!(resolve_model(None), "gemini-3.5-flash-lite");
     assert_eq!(resolve_model(Some("custom-model")), "custom-model");
 
     // Critical: gemini-4-hydrogen rejects "minimal" with HTTP 400.
@@ -25,6 +26,49 @@ fn test_model_resolution_and_thinking_levels() {
     assert_eq!(default_thinking_level("gemini-4-carbon"), Some("medium"));
     assert_eq!(default_thinking_level("gemini-3.5-flash-lite"), Some("minimal"));
     assert_eq!(default_thinking_level("unknown-model"), None);
+}
+
+#[test]
+fn test_settings_v1_to_v2_migration_preserves_custom_routes() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Untouched v1 Gemini defaults upgrade cleanly to v2
+    let v1_default_path = tmp.path().join("v1_default.json");
+    std::fs::write(
+        &v1_default_path,
+        serde_json::to_string_pretty(&json!({
+            "tier_routes": {
+                "fast": {"provider": "gemini", "model": "gemini-4-hydrogen"},
+                "balanced": {"provider": "gemini", "model": "gemini-4-neon"},
+                "reasoning": {"provider": "gemini", "model": "gemini-4-carbon"},
+                "lite": {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mgr_def = SettingsManager::new(Some(v1_default_path));
+    assert_eq!(mgr_def.resolve_tier(Some("fast")).1, "gemini-3.5-flash-lite");
+    assert_eq!(mgr_def.resolve_tier(Some("balanced")).1, "gemini-4-hydrogen");
+
+    // Custom routes in v1 are preserved untouched
+    let v1_custom_path = tmp.path().join("v1_custom.json");
+    std::fs::write(
+        &v1_custom_path,
+        serde_json::to_string_pretty(&json!({
+            "endpoints": [{"id": "lan", "name": "LAN", "base_url": "http://127.0.0.1:8080/v1", "default_model": "qwen2.5-vl"}],
+            "tier_routes": {
+                "fast": {"provider": "lan", "model": "qwen2.5-vl"},
+                "balanced": {"provider": "gemini", "model": "gemini-3.8-flash"}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mgr_cust = SettingsManager::new(Some(v1_custom_path));
+    assert_eq!(mgr_cust.resolve_tier(Some("fast")).0, "lan");
+    assert_eq!(mgr_cust.resolve_tier(Some("fast")).1, "qwen2.5-vl");
+    assert_eq!(mgr_cust.resolve_tier(Some("balanced")).1, "gemini-3.8-flash");
 }
 
 #[cfg(unix)]

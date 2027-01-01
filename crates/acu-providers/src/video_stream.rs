@@ -7,14 +7,14 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ImageFormat, Rgb, RgbImage};
 
-pub const DEFAULT_MAX_LONG_EDGE: u32 = 1280;
-pub const DEFAULT_JPEG_QUALITY: u8 = 75;
+pub const DEFAULT_MAX_LONG_EDGE: u32 = 1024;
+pub const DEFAULT_JPEG_QUALITY: u8 = 72;
 /// Mean absolute grayscale luma delta threshold on the 0..255 scale (`>= 4.0`).
 pub const DEFAULT_DELTA_THRESHOLD: f64 = 4.0;
 /// 0.5 FPS heartbeat when the desktop is static.
 pub const DEFAULT_IDLE_HEARTBEAT_S: f64 = 2.0;
-/// ~3.0 FPS minimum interval when active or changing.
-pub const DEFAULT_ACTIVE_INTERVAL_S: f64 = 0.33;
+/// 4.0 FPS minimum interval when active or changing.
+pub const DEFAULT_ACTIVE_INTERVAL_S: f64 = 0.25;
 
 /// Delta-gated JPEG encoder for low-bandwidth Gemini Live video streaming.
 ///

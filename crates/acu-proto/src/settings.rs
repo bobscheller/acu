@@ -189,6 +189,7 @@ fn valid_hex(val: &Value) -> Option<String> {
 
 pub fn default_settings() -> Value {
     json!({
+        "settings_version": 2,
         "theme": {
             "preset": "antigravity_dark",
             "colors": {},
@@ -333,6 +334,34 @@ fn merge_loaded(raw: &Value) -> Value {
             }
         }
     }
+
+    // Migrate untouched v1 Gemini defaults to v2 low-latency tier routing.
+    let loaded_version = obj
+        .get("settings_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    if loaded_version < 2 {
+        let fast_is_v1_default = data.pointer("/tier_routes/fast/provider").and_then(Value::as_str)
+            == Some("gemini")
+            && data.pointer("/tier_routes/fast/model").and_then(Value::as_str)
+                == Some("gemini-4-hydrogen");
+        if fast_is_v1_default {
+            data["tier_routes"]["fast"]["model"] = Value::String(model_for_tier("fast").to_string());
+        }
+        let balanced_is_v1_default = data
+            .pointer("/tier_routes/balanced/provider")
+            .and_then(Value::as_str)
+            == Some("gemini")
+            && data
+                .pointer("/tier_routes/balanced/model")
+                .and_then(Value::as_str)
+                == Some("gemini-4-neon");
+        if balanced_is_v1_default {
+            data["tier_routes"]["balanced"]["model"] =
+                Value::String(model_for_tier("balanced").to_string());
+        }
+    }
+    data["settings_version"] = json!(2);
 
     data
 }

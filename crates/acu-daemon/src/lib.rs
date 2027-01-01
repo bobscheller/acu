@@ -26,7 +26,9 @@ use acu_proto::safety::SafetyGatekeeper;
 use acu_proto::settings::{SettingsManager, GEMINI_AVAILABLE_MODELS};
 use acu_proto::traits::{BackendHooks, PlatformBackend};
 use acu_proto::AudioBackend;
-use acu_providers::gemini_interactions::ping_gemini_interactions;
+use acu_providers::gemini_interactions::{
+    ping_gemini_interactions, prewarm_gemini_tls, DEFAULT_INTERACTIONS_BASE_URL,
+};
 use acu_providers::gemini_live::{GeminiLiveSessionManager, LiveCallbacks};
 use acu_providers::openai_compat::probe_openai_endpoint;
 use acu_providers::runner::{ComputerUseRunner, ConfirmCallback, RunOptions, RunnerEventCallback};
@@ -272,6 +274,13 @@ impl AcuDaemon {
             }
         });
         *self.inner.accept_task.lock().unwrap() = Some(handle);
+        if !self.inner.settings.get_gemini_api_key().is_empty()
+            || resolve_api_key(None, None, true).0.is_some()
+        {
+            tokio::spawn(async move {
+                prewarm_gemini_tls(DEFAULT_INTERACTIONS_BASE_URL).await;
+            });
+        }
         Ok(())
     }
 
@@ -336,6 +345,13 @@ impl AcuDaemon {
             }
         });
         *self.inner.accept_task.lock().unwrap() = Some(handle);
+        if !self.inner.settings.get_gemini_api_key().is_empty()
+            || resolve_api_key(None, None, true).0.is_some()
+        {
+            tokio::spawn(async move {
+                prewarm_gemini_tls(DEFAULT_INTERACTIONS_BASE_URL).await;
+            });
+        }
         Ok(())
     }
 

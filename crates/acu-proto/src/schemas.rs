@@ -158,6 +158,78 @@ pub fn build_live_tools() -> Vec<Value> {
                     },
                     "required": ["keys"]
                 }
+            },
+            {
+                "name": "quick_click",
+                "description": "Immediately click a visible element from the live desktop video stream (0..999 normalized coordinates, gated by SafetyGatekeeper) without starting a multi-turn runner.",
+                "behavior": "NON_BLOCKING",
+                "parameters_json_schema": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "integer", "description": "Horizontal coordinate (0..999)." },
+                        "y": { "type": "integer", "description": "Vertical coordinate (0..999)." },
+                        "button": {
+                            "type": "string",
+                            "enum": ["left", "right", "middle", "double"],
+                            "description": "Mouse button or double-click (default 'left')."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Short human-readable intent for the click."
+                        }
+                    },
+                    "required": ["x", "y"]
+                }
+            },
+            {
+                "name": "quick_type",
+                "description": "Immediately type text into the currently focused field (gated by SafetyGatekeeper) without starting a multi-turn runner.",
+                "behavior": "NON_BLOCKING",
+                "parameters_json_schema": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "Text to type." },
+                        "press_enter": { "type": "boolean", "description": "Press Enter after typing." },
+                        "clear_before_typing": { "type": "boolean", "description": "Select all and clear before typing." },
+                        "reason": { "type": "string", "description": "Short human-readable intent." }
+                    },
+                    "required": ["text"]
+                }
+            },
+            {
+                "name": "quick_press_key",
+                "description": "Immediately press a single keyboard key (e.g. 'escape', 'enter', 'tab', 'space', 'backspace') without starting a multi-turn runner.",
+                "behavior": "NON_BLOCKING",
+                "parameters_json_schema": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string", "description": "Key name to press." },
+                        "reason": { "type": "string", "description": "Short human-readable intent." }
+                    },
+                    "required": ["key"]
+                }
+            },
+            {
+                "name": "quick_scroll",
+                "description": "Immediately scroll the screen in a direction without starting a multi-turn runner.",
+                "behavior": "NON_BLOCKING",
+                "parameters_json_schema": {
+                    "type": "object",
+                    "properties": {
+                        "direction": {
+                            "type": "string",
+                            "enum": ["down", "up", "left", "right"]
+                        },
+                        "magnitude_in_pixels": {
+                            "type": "integer",
+                            "description": "Approximate scroll distance in pixels (default 360)."
+                        },
+                        "x": { "type": "integer", "description": "Optional pointer X (0..999, default 500)." },
+                        "y": { "type": "integer", "description": "Optional pointer Y (0..999, default 500)." },
+                        "reason": { "type": "string", "description": "Short human-readable intent." }
+                    },
+                    "required": ["direction"]
+                }
             }
         ]
     })]

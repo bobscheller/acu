@@ -17,18 +17,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve version
-        id: meta
-        shell: pwsh
-        run: |
-          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
-            $ver = "${{ github.ref_name }}".TrimStart("v")
-          } else {
-            $ver = "dev"
-          }
-          "version=$ver" >> $env:GITHUB_OUTPUT
-          "zip_name=acu-$ver-windows-x64.zip" >> $env:GITHUB_OUTPUT
-
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -110,7 +98,7 @@ jobs:
           Copy-Item -Force "packaging\windows\README-WINDOWS.txt" $stage
           Copy-Item -Force "LICENSE" $stage
 
-          $zipPath = Join-Path $PWD "dist\${{ steps.meta.outputs.zip_name }}"
+          $zipPath = Join-Path $PWD "dist\acu-windows-x64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
           Write-Host "Created $zipPath"
           Get-Item $zipPath | Format-List Name, Length
@@ -119,20 +107,110 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: acu-windows-x64
-          path: dist/${{ steps.meta.outputs.zip_name }}
+          path: dist/acu-windows-x64.zip
+
+  build-linux-x64:
+    name: Build Linux x86_64 Bundle (Arch / Omarchy)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Typecheck and build Control Center MCP App
+        working-directory: mcp-app
+        run: |
+          npm install
+          npm run typecheck
+          npm run build
+
+      - name: Build, test, and package inside archlinux:latest
+        run: |
+          docker run --rm -v "${PWD}:/work" -w /work archlinux:latest bash -euo pipefail -c '
+            pacman -Sy --noconfirm --needed base-devel cmake rust wayland wayland-protocols libxkbcommon qt6-base qt6-declarative qt6-wayland layer-shell-qt
+            cargo test --workspace
+            cargo build --release --workspace
+            cmake -S hud -B build-hud -DCMAKE_BUILD_TYPE=Release -DACU_BUILD_TESTS=ON
+            cmake --build build-hud --parallel
+            QT_QPA_PLATFORM=offscreen ctest --test-dir build-hud --output-on-failure
+            echo "--- acu-hud shared libraries ---"
+            ldd build-hud/acu-hud
+
+            STAGE=/work/dist/acu-linux-x86_64
+            rm -rf "${STAGE}"
+            mkdir -p "${STAGE}/bin" "${STAGE}/plugin"
+            install -m 755 target/release/acu target/release/acu-daemon target/release/acu-mcp "${STAGE}/bin/"
+            install -m 755 build-hud/acu-hud "${STAGE}/bin/acu-hud"
+
+            for item in plugin.json mcp_config.json README.md assets bin skills agents rules; do
+              cp -a "plugin/${item}" "${STAGE}/plugin/${item}"
+            done
+            chmod +x "${STAGE}/plugin/bin/acu-mcp"
+
+            install -m 755 packaging/linux/install.sh "${STAGE}/install.sh"
+            install -m 755 packaging/linux/uninstall.sh "${STAGE}/uninstall.sh"
+            install -m 644 packaging/linux/README-LINUX.txt "${STAGE}/README-LINUX.txt"
+            install -m 644 LICENSE "${STAGE}/LICENSE"
+
+            tar -czf /work/dist/acu-linux-x86_64.tar.gz -C "${STAGE}" .
+            ls -lh /work/dist/acu-linux-x86_64.tar.gz
+          '
+          sudo chown -R "$(id -u):$(id -g)" dist
+
+      - name: Upload Linux bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: acu-linux-x86_64
+          path: dist/acu-linux-x86_64.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows-x64, build-linux-x64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          ls -lh
+          sha256sum acu-linux-x86_64.tar.gz acu-windows-x64.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/${{ steps.meta.outputs.zip_name }}
+          files: |
+            release-assets/acu-linux-x86_64.tar.gz
+            release-assets/acu-windows-x64.zip
+            release-assets/SHA256SUMS.txt
           generate_release_notes: true
           body: |
             ## Antigravity Computer Use (`${{ github.ref_name }}`)
 
-            ### Windows x64 (Zero Prerequisites — No Python, Rust, or Admin Needed)
-            1. Download **`${{ steps.meta.outputs.zip_name }}`** below and extract it.
-            2. Right-click **`install.ps1`** → **Run with PowerShell** (or run `powershell -ExecutionPolicy Bypass -File .\install.ps1`).
-            3. Click the gear icon (**Settings**) on the HUD pill — or open **Computer Use → Settings** in Antigravity — and paste your own Gemini API key (or point it at a local Ollama / `llama.cpp` server).
+            ### Install with Antigravity (Recommended — Zero `sudo` / No Admin)
+            Paste this prompt into Antigravity (or any coding agent):
+
+            ```text
+            Read https://raw.githubusercontent.com/bobscheller/acu/main/INSTALL.md and install Antigravity Computer Use on my machine.
+            ```
+
+            ### Manual Download
+            - **Windows x64 (`acu-windows-x64.zip`):** Self-contained bundle with Qt 6 runtime DLLs. Extract and run `install.ps1`.
+            - **Linux x86_64 (`acu-linux-x86_64.tar.gz`):** Omarchy / Arch / Hyprland user-local bundle. Extract and run `./install.sh` (installs to `~/.local/bin`, `~/.config/systemd/user`, and `~/.gemini/config/plugins/acu`).
+            - **macOS 14+:** Build from source for this release — see [INSTALL.md](https://github.com/bobscheller/acu/blob/main/INSTALL.md#step-2c--macos-14-build-from-source).
+            - **Checksums:** Verify downloads against `SHA256SUMS.txt`.
+
+            After installing, open **Settings** (HUD gear icon or **Computer Use → Settings** in Antigravity) to add your own Gemini API key or point it at a local Ollama / `llama.cpp` server.
 
             Press **`Esc` twice** quickly (`Esc Esc`) or move your physical mouse anytime to pause automation immediately.

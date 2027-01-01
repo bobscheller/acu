@@ -80,7 +80,10 @@ pub fn transcode_captured_image(
         img
     };
 
-    let rgb = resized.to_rgb8();
+    let rgb = match resized {
+        image::DynamicImage::ImageRgb8(buf) => buf,
+        other => other.into_rgb8(),
+    };
     let out_w = rgb.width();
     let out_h = rgb.height();
     let mut out = Vec::with_capacity((out_w * out_h) as usize);

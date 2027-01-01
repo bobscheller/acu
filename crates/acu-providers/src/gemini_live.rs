@@ -61,7 +61,12 @@ pub fn scheduling_for_tool(name: &str) -> &'static str {
     match name {
         "stop_desktop_goal" => "INTERRUPT",
         "annotate_screen" => "SILENT",
-        "dispatch_desktop_goal" | "quick_hotkey" => "WHEN_IDLE",
+        "dispatch_desktop_goal"
+        | "quick_hotkey"
+        | "quick_click"
+        | "quick_type"
+        | "quick_press_key"
+        | "quick_scroll" => "WHEN_IDLE",
         _ => "WHEN_IDLE",
     }
 }
@@ -261,6 +266,7 @@ pub struct GeminiLiveSessionManager {
     inner: Arc<Mutex<LiveInner>>,
     ready_notify: Arc<Notify>,
     wake_notify: Arc<Notify>,
+    video_wake_notify: Arc<Notify>,
     supervisor_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     live_flag: Arc<AtomicBool>,
 }
@@ -309,6 +315,7 @@ impl GeminiLiveSessionManager {
             })),
             ready_notify: Arc::new(Notify::new()),
             wake_notify: Arc::new(Notify::new()),
+            video_wake_notify: Arc::new(Notify::new()),
             supervisor_handle: Arc::new(Mutex::new(None)),
             live_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -497,6 +504,7 @@ impl GeminiLiveSessionManager {
         }
         if !muted {
             self.wake_notify.notify_waiters();
+            self.video_wake_notify.notify_waiters();
         }
         self.emit_state().await;
         Ok(self.get_state())
@@ -556,6 +564,7 @@ impl GeminiLiveSessionManager {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Live session is not connected."))?;
         let _ = tx.send(json!({ "realtime_input": { "text": cleaned } }));
+        self.video_wake_notify.notify_waiters();
         self.emit_state().await;
         Ok(self.get_state())
     }
@@ -997,7 +1006,7 @@ impl GeminiLiveSessionManager {
                     }
                     if let Ok(frame) = self
                         .backend
-                        .capture_frame(&display_id, 1280, "jpeg", 75, false)
+                        .capture_frame(&display_id, 1024, "jpeg", 72, false)
                         .await
                     {
                         let busy = !self.audio.muted()
@@ -1022,7 +1031,10 @@ impl GeminiLiveSessionManager {
                 }
             }
 
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                _ = self.video_wake_notify.notified() => {}
+            }
         }
     }
 
@@ -1169,6 +1181,124 @@ impl GeminiLiveSessionManager {
                     .unwrap_or_else(|| format!("Hotkey {}", keys.join("+")));
                 if let Some(cb) = &self.callbacks.on_quick_action {
                     cb("hotkey".to_string(), json!({"keys": keys, "intent": intent})).await
+                } else {
+                    json!({"status": "error", "error": "Quick action handler unavailable"})
+                }
+            }
+            "quick_click" => {
+                let Some(x) = args.get("x").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))) else {
+                    return json!({"status": "error", "error": "Missing x"});
+                };
+                let Some(y) = args.get("y").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))) else {
+                    return json!({"status": "error", "error": "Missing y"});
+                };
+                let button = args
+                    .get("button")
+                    .and_then(Value::as_str)
+                    .unwrap_or("left")
+                    .trim()
+                    .to_ascii_lowercase();
+                let action = match button.as_str() {
+                    "right" => "right_click",
+                    "middle" => "middle_click",
+                    "double" => "double_click",
+                    _ => "click",
+                };
+                let intent = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("{action} ({x}, {y})"));
+                if let Some(cb) = &self.callbacks.on_quick_action {
+                    cb(action.to_string(), json!({"x": x.clamp(0, 999), "y": y.clamp(0, 999), "intent": intent})).await
+                } else {
+                    json!({"status": "error", "error": "Quick action handler unavailable"})
+                }
+            }
+            "quick_type" => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    return json!({"status": "error", "error": "Empty text"});
+                }
+                let press_enter = args.get("press_enter").and_then(Value::as_bool).unwrap_or(false);
+                let clear_before_typing = args
+                    .get("clear_before_typing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let intent = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Type text");
+                if let Some(cb) = &self.callbacks.on_quick_action {
+                    cb(
+                        "type".to_string(),
+                        json!({
+                            "text": text,
+                            "press_enter": press_enter,
+                            "clear_before_typing": clear_before_typing,
+                            "intent": intent,
+                        }),
+                    )
+                    .await
+                } else {
+                    json!({"status": "error", "error": "Quick action handler unavailable"})
+                }
+            }
+            "quick_press_key" => {
+                let key = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if key.is_empty() {
+                    return json!({"status": "error", "error": "Empty key"});
+                }
+                let intent = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("Press {key}"));
+                if let Some(cb) = &self.callbacks.on_quick_action {
+                    cb("press_key".to_string(), json!({"key": key, "intent": intent})).await
+                } else {
+                    json!({"status": "error", "error": "Quick action handler unavailable"})
+                }
+            }
+            "quick_scroll" => {
+                let direction = args
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("down")
+                    .to_ascii_lowercase();
+                let x = args.get("x").and_then(Value::as_i64).unwrap_or(500).clamp(0, 999);
+                let y = args.get("y").and_then(Value::as_i64).unwrap_or(500).clamp(0, 999);
+                let mag = args
+                    .get("magnitude_in_pixels")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(360)
+                    .clamp(50, 2400);
+                let intent = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("Scroll {direction}"));
+                if let Some(cb) = &self.callbacks.on_quick_action {
+                    cb(
+                        "scroll".to_string(),
+                        json!({
+                            "x": x,
+                            "y": y,
+                            "direction": direction,
+                            "magnitude_in_pixels": mag,
+                            "intent": intent,
+                        }),
+                    )
+                    .await
                 } else {
                     json!({"status": "error", "error": "Quick action handler unavailable"})
                 }

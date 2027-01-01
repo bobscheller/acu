@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use once_cell::sync::Lazy;
 use reqwest::Client;
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -11,6 +12,36 @@ use acu_proto::default_thinking_level;
 use acu_proto::url_guard::validate_secret_no_control_chars;
 
 pub const DEFAULT_INTERACTIONS_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+
+static SHARED_GEMINI_HTTP: Lazy<Client> = Lazy::new(|| {
+    Client::builder()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(6)
+        .pool_idle_timeout(Duration::from_secs(180))
+        .http2_keep_alive_interval(Some(Duration::from_secs(25)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(25))
+        .build()
+        .expect("Failed to build shared Gemini HTTP client")
+});
+
+/// Process-wide persistent HTTP/2 client pool shared across Gemini API requests.
+pub fn shared_gemini_http_client() -> &'static Client {
+    &SHARED_GEMINI_HTTP
+}
+
+/// Pre-warm DNS, TCP, TLS 1.3, and HTTP/2 ALPN against the Gemini API origin.
+/// Ignores HTTP error statuses (e.g. 404) since only connection setup matters.
+pub async fn prewarm_gemini_tls(base_url: &str) {
+    let url = format!("{}/", base_url.trim().trim_end_matches('/'));
+    let _ = shared_gemini_http_client()
+        .head(&url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionCallStep {
@@ -206,6 +237,7 @@ pub struct GeminiInteractionsClient {
     http: Client,
     api_key: String,
     base_url: String,
+    timeout: Duration,
 }
 
 impl GeminiInteractionsClient {
@@ -216,13 +248,11 @@ impl GeminiInteractionsClient {
             .trim()
             .trim_end_matches('/')
             .to_string();
-        let http = Client::builder()
-            .timeout(Duration::from_secs_f64(timeout_s.max(1.0)))
-            .build()?;
         Ok(Self {
-            http,
+            http: shared_gemini_http_client().clone(),
             api_key: key,
             base_url: base,
+            timeout: Duration::from_secs_f64(timeout_s.max(1.0)),
         })
     }
 
@@ -295,6 +325,7 @@ impl GeminiInteractionsClient {
         let resp = self
             .http
             .post(&url)
+            .timeout(self.timeout)
             .header("x-goog-api-key", &self.api_key)
             .header("Content-Type", "application/json")
             .json(&body)
