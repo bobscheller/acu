@@ -11,3 +11,5 @@ mcp-app/node_modules/
 pkgbuild/pkg/
 pkgbuild/src/
 *.pkg.tar.*
+__pycache__/
+*.pyc

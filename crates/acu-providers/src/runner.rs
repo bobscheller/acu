@@ -30,6 +30,7 @@ use crate::gemini_interactions::{
     DEFAULT_INTERACTIONS_BASE_URL,
 };
 use crate::openai_compat::OpenAIChatInteractionAdapter;
+use crate::recorder::SessionRecorder;
 
 pub const DEFAULT_CAPTURE_LONG_EDGE: u32 = 1024;
 pub const DEFAULT_CAPTURE_JPEG_QUALITY: u8 = 72;
@@ -57,6 +58,7 @@ pub struct RunOptions {
     pub ttl_ms: u64,
     pub allow_fallback: bool,
     pub enable_prompt_injection_detection: bool,
+    pub record_session: Option<String>,
 }
 
 impl Default for RunOptions {
@@ -70,6 +72,7 @@ impl Default for RunOptions {
             ttl_ms: 20_000,
             allow_fallback: true,
             enable_prompt_injection_detection: true,
+            record_session: None,
         }
     }
 }
@@ -788,6 +791,12 @@ or configure ~/.config/gemini-api/config.yaml."
                 true,
             )
             .await?;
+        let recorder = opts
+            .record_session
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| SessionRecorder::open(s).ok());
+        let mut last_frame_bytes = initial_frame.data.clone();
         let init_b64 = BASE64.encode(&initial_frame.data);
         let init_input = json!([
             { "type": "text", "text": goal },
@@ -1111,6 +1120,17 @@ or configure ~/.config/gemini-api/config.yaml."
                 }
 
                 let receipt = self.backend.actuate(fname, args, &target_display).await?;
+                if let Some(ref rec) = recorder {
+                    let _ = rec.record_step(
+                        "runner",
+                        fname,
+                        args,
+                        active_window.as_ref(),
+                        is_sensitive,
+                        Some(&last_frame_bytes),
+                        &intent,
+                    );
+                }
                 if !receipt.executed && self.abort_flag.load(Ordering::SeqCst) {
                     let _ = self.backend.release_all_inputs().await;
                     return Ok(self.aborted_result(
@@ -1207,6 +1227,7 @@ or configure ~/.config/gemini-api/config.yaml."
                             true,
                         )
                         .await?;
+                    last_frame_bytes = frame.data.clone();
                     result_blocks.push(json!({
                         "type": "image",
                         "mime_type": frame.mime_type,

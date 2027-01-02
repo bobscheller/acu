@@ -7,6 +7,7 @@ pub mod models;
 pub mod safety;
 pub mod schemas;
 pub mod settings;
+pub mod skills;
 pub mod testing;
 pub mod traits;
 pub mod url_guard;

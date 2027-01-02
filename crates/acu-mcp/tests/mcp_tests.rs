@@ -581,3 +581,140 @@ async fn mcp_graceful_snapshot_when_daemon_unreachable_and_html_override() {
 
     client.shutdown().await;
 }
+
+
+async fn send_raw_http(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    stream.write_all(req.as_bytes()).await.unwrap();
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let text = String::from_utf8_lossy(&resp).to_string();
+    let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head.to_string(), body_part.to_string())
+}
+
+#[tokio::test]
+async fn streamable_http_auth_origin_and_roundtrip() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = acu_mcp::http::HttpServerConfig {
+        bind: addr,
+        token: Some("tok-256-bit-test".to_string()),
+        allowed_origins: vec!["https://trusted.ts.net".to_string()],
+    };
+    let app = acu_mcp::http::build_http_router(&cfg);
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1. Healthz works without auth
+    let (st, _, body) = send_raw_http(addr, "GET", "/healthz", &[], "").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("\"ok\":true"));
+
+    // 2. Missing/invalid bearer -> 401
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26", "capabilities": {} }
+    })
+    .to_string();
+    let (st, _, _) = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Content-Type", "application/json")],
+        &init_body,
+    )
+    .await;
+    assert_eq!(st, 401);
+
+    let (st, _, _) = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer wrong"),
+        ],
+        &init_body,
+    )
+    .await;
+    assert_eq!(st, 401);
+
+    // 3. Disallowed Origin -> 403
+    let (st, _, _) = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer tok-256-bit-test"),
+            ("Origin", "https://evil.example"),
+        ],
+        &init_body,
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // 4. Allowed Origin + valid Bearer -> 200 initialize & tools/list
+    let (st, head, body) = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer tok-256-bit-test"),
+            ("Origin", "https://trusted.ts.net"),
+        ],
+        &init_body,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(head.to_ascii_lowercase().contains("mcp-session-id:"));
+    assert!(body.contains("2025-03-26"));
+
+    let list_body = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}).to_string();
+    let (st, _, body) = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer tok-256-bit-test"),
+        ],
+        &list_body,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let tools = parsed["result"]["tools"].as_array().unwrap();
+    let exec_tool = tools.iter().find(|t| t["name"] == "acu_execute_task").unwrap();
+    assert!(exec_tool["inputSchema"]["properties"].get("target").is_some());
+
+    srv.abort();
+}

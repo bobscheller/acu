@@ -548,3 +548,176 @@ async fn guide_hit_boxes_auto_advance_and_clear_annotations() {
 
     daemon.stop().await.unwrap();
 }
+
+
+#[test]
+fn approval_signer_cards_and_stubs() {
+    use acu_daemon::approval::{
+        build_generic_webhook_stub_payload, build_google_chat_card, build_ms_teams_stub_payload,
+        build_ntfy_stub_payload, ApprovalSigner,
+    };
+    use acu_proto::models::ConfirmationRequest;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let signer = ApprovalSigner::new();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let exp = now + 60;
+    let sig = signer.sign("req-42", "approve", exp);
+
+    assert!(signer.verify("req-42", "approve", exp, &sig));
+    assert!(!signer.verify("req-42", "deny", exp, &sig));
+    assert!(!signer.verify("req-99", "approve", exp, &sig));
+    assert!(!signer.verify("req-42", "approve", now.saturating_sub(1), &sig));
+    assert!(!signer.verify("req-42", "maybe", exp, &sig));
+
+    let req = ConfirmationRequest {
+        request_id: "req-42".to_string(),
+        action: "run_shell".to_string(),
+        intent: "Delete temp folder".to_string(),
+        reason: "Destructive command detected".to_string(),
+        category: "destructive".to_string(),
+        arguments: json!({"cmd": "rm -rf /tmp/x"}),
+    };
+    let card = build_google_chat_card(
+        &req,
+        "https://omarchy.ts.net",
+        exp,
+        &sig,
+        "denysig",
+        60,
+    );
+    assert!(card["cardsV2"][0]["card"]["sections"][0]["widgets"].as_array().unwrap().len() >= 5);
+    assert!(card.to_string().contains("decision=approve"));
+    assert!(card.to_string().contains("acu approvals approve req-42"));
+
+    let teams = build_ms_teams_stub_payload(&req, 60);
+    assert_eq!(teams["attachments"][0]["content"]["type"], "AdaptiveCard");
+    let ntfy = build_ntfy_stub_payload(&req, 60);
+    assert_eq!(ntfy["priority"], 4);
+    let (env_body, env_sig) = build_generic_webhook_stub_payload(&req, &signer, "wh-secret", exp);
+    assert_eq!(env_body["event"], "acu.approval_required");
+    assert!(env_sig.starts_with("sha256="));
+}
+
+#[tokio::test]
+async fn worker_router_resolution_and_remote_mcp_mock() {
+    use acu_daemon::workers::{call_remote_mcp_tool, list_workers_json, resolve_worker, ResolvedWorker};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SettingsManager::new(Some(tmp.path().join("settings.json")));
+    mgr.apply_update(&json!({
+        "workers": [{
+            "id": "devkit-hv",
+            "name": "Dev Kit Hyper-V",
+            "kind": "hyperv_vm",
+            "url": "http://127.0.0.1:9999/mcp",
+            "token": "worker-tok",
+            "is_default_virtual": true,
+            "enabled": true
+        }]
+    }))
+    .unwrap();
+
+    assert!(matches!(
+        resolve_worker(&mgr, Some("local"), false, "Hyprland").unwrap(),
+        ResolvedWorker::Local
+    ));
+    assert!(matches!(
+        resolve_worker(&mgr, None, true, "Hyprland").unwrap(),
+        ResolvedWorker::HyprlandVirtual
+    ));
+    assert!(matches!(
+        resolve_worker(&mgr, None, true, "Windows").unwrap(),
+        ResolvedWorker::RemoteMcp(ref w) if w.id == "devkit-hv"
+    ));
+    assert!(matches!(
+        resolve_worker(&mgr, Some("windows_sandbox"), false, "Windows").unwrap(),
+        ResolvedWorker::WindowsSandbox(_)
+    ));
+    assert!(resolve_worker(&mgr, Some("missing"), false, "Hyprland").is_err());
+
+    let listed = list_workers_json(&mgr, "Hyprland");
+    assert!(listed["workers"].as_array().unwrap().len() >= 3);
+
+    // Mock HTTP MCP worker
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req_txt = String::from_utf8_lossy(&buf[..n]);
+        assert!(req_txt
+            .to_ascii_lowercase()
+            .contains("authorization: bearer worker-tok"));
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "structuredContent": { "status": "completed", "worker": "mock" } }
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let out = call_remote_mcp_tool(
+        &format!("http://127.0.0.1:{}", addr.port()),
+        "worker-tok",
+        "acu_execute_task",
+        &json!({ "goal": "hello" }),
+        10.0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], "completed");
+    assert_eq!(out["worker"], "mock");
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn daemon_pending_confirmations_and_token_resolution() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, _, _, sock_path) = make_daemon(&dir);
+    daemon.start().await.unwrap();
+
+    let pend = send_ipc_request(
+        "core.pendingConfirmations",
+        None,
+        Some(&sock_path),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pend["pending"].as_array().unwrap().len(), 0);
+
+    let workers = send_ipc_request(
+        "core.listWorkers",
+        None,
+        Some(&sock_path),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert!(!workers["workers"].as_array().unwrap().is_empty());
+
+    let bad_tok = send_ipc_request(
+        "core.resolveApprovalToken",
+        Some(json!({
+            "request_id": "nonexistent",
+            "decision": "approve",
+            "exp": 9999999999u64,
+            "sig": "deadbeef"
+        })),
+        Some(&sock_path),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_tok["ok"], false);
+
+    daemon.stop().await.unwrap();
+}

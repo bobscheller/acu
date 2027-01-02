@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adk-acu"
+version = "0.3.0"
+description = "Optional Google ADK BaseComputer and MCP toolset bridge for Antigravity Computer Use (acu)."
+readme = "../../docs/tailscale-and-interop.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+adk = ["google-adk>=1.0.0"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+include = ["adk_acu*"]

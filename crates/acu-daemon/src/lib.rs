@@ -1,4 +1,7 @@
-//! Cross-platform `acu-daemon` JSON-RPC 2.0 server over UNIX domain sockets.
+//! Cross-platform `acu-daemon` JSON-RPC 2.0 server over UNIX domain sockets and Windows Named Pipes.
+
+pub mod approval;
+pub mod workers;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +39,8 @@ use acu_providers::gemini_live::{GeminiLiveSessionManager, LiveCallbacks};
 use acu_providers::openai_compat::probe_openai_endpoint;
 use acu_providers::runner::{ComputerUseRunner, ConfirmCallback, RunOptions, RunnerEventCallback};
 use acu_providers::video_stream::{luma_thumb_64x36, mean_abs_delta};
+use approval::{dispatch_approval_channels, ApprovalSigner};
+use workers::{call_remote_mcp_tool, list_workers_json, resolve_worker, ResolvedWorker};
 
 /// Compute display-global pixel hit boxes `(ann_idx, x1, y1, x2, y2)` for clickable guide annotations.
 pub fn annotation_hit_boxes(
@@ -147,6 +152,7 @@ struct DaemonInner {
 
     clients: Mutex<HashMap<u64, ClientTx>>,
     hud_clients: Mutex<HashMap<u64, ClientTx>>,
+    event_subscribers: Mutex<HashMap<u64, ClientTx>>,
     next_client_id: AtomicU64,
 
     hud_rpc_seq: AtomicU64,
@@ -159,6 +165,7 @@ struct DaemonInner {
     guide_watcher_task: Mutex<Option<JoinHandle<()>>>,
 
     pending_confirmations: Mutex<HashMap<String, PendingConfirmation>>,
+    approval_signer: ApprovalSigner,
 
     lock_file: Mutex<Option<FileLock>>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
@@ -193,6 +200,7 @@ impl AcuDaemon {
             live_manager: Mutex::new(None),
             clients: Mutex::new(HashMap::new()),
             hud_clients: Mutex::new(HashMap::new()),
+            event_subscribers: Mutex::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
             hud_rpc_seq: AtomicU64::new(0),
             hud_rpc_waiters: Mutex::new(HashMap::new()),
@@ -201,6 +209,7 @@ impl AcuDaemon {
             guide_session: Mutex::new(GuideSession::default()),
             guide_watcher_task: Mutex::new(None),
             pending_confirmations: Mutex::new(HashMap::new()),
+            approval_signer: ApprovalSigner::new(),
             lock_file: Mutex::new(None),
             accept_task: Mutex::new(None),
             shutdown_tx,
@@ -1002,6 +1011,7 @@ impl DaemonInner {
             ttl_ms,
             allow_fallback: true,
             enable_prompt_injection_detection: true,
+            record_session: None,
         };
 
         let runner = self.build_runner();
@@ -1060,23 +1070,102 @@ impl DaemonInner {
         })
     }
 
-    async fn request_confirmation(&self, req: ConfirmationRequest) -> bool {
+    fn broadcast_event(&self, method: &str, params: &Value) {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let Ok(encoded) = serde_json::to_string(&msg) else {
+            return;
+        };
+        let mut dead = Vec::new();
+        {
+            let subs = self.event_subscribers.lock().unwrap();
+            for (cid, tx) in subs.iter() {
+                if tx.send(encoded.clone()).is_err() {
+                    dead.push(*cid);
+                }
+            }
+        }
+        if !dead.is_empty() {
+            let mut subs = self.event_subscribers.lock().unwrap();
+            for cid in dead {
+                subs.remove(&cid);
+            }
+        }
+    }
+
+    fn has_approval_sink(&self) -> bool {
+        if self.hud_client_count() > 0 {
+            return true;
+        }
+        if !self.event_subscribers.lock().unwrap().is_empty() {
+            return true;
+        }
+        self.settings
+            .get_approvals_config()
+            .channels
+            .iter()
+            .any(|c| c.enabled)
+    }
+
+    fn resolve_pending_confirmation(&self, req_id: &str, approved: bool) -> bool {
+        let pending = self.pending_confirmations.lock().unwrap().remove(req_id);
+        if let Some(p) = pending {
+            let _ = p.tx.send(approved);
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn request_confirmation(self: &Arc<Self>, req: ConfirmationRequest) -> bool {
         let (tx, rx) = oneshot::channel();
+        let approvals_cfg = self.settings.get_approvals_config();
+        let timeout_dur = Duration::from_secs(approvals_cfg.timeout_s.clamp(10, 600));
         let info = json!({
             "request_id": req.request_id,
             "action": req.action,
             "intent": req.intent,
             "reason": req.reason,
             "category": req.category,
+            "timeout_s": approvals_cfg.timeout_s,
         });
         let req_id = req.request_id.clone();
         self.pending_confirmations
             .lock()
             .unwrap()
             .insert(req_id.clone(), PendingConfirmation { tx, info: info.clone() });
+
+        // Fan out simultaneously to local HUD, remote MCP SSE subscribers, and webhooks.
         self.broadcast("hud.requestConfirmation", &info);
-        let approved = rx.await.unwrap_or(false);
+        self.broadcast_event("event.confirmationRequired", &info);
+        if approvals_cfg.channels.iter().any(|c| c.enabled) {
+            let inner = self.clone();
+            let req_c = req.clone();
+            tokio::spawn(async move {
+                let _ = dispatch_approval_channels(
+                    &req_c,
+                    &approvals_cfg,
+                    &inner.approval_signer,
+                    &inner.audit,
+                )
+                .await;
+            });
+        }
+
+        // Fail closed (deny) if nobody responds before timeout.
+        let approved = match tokio::time::timeout(timeout_dur, rx).await {
+            Ok(Ok(val)) => val,
+            _ => false,
+        };
         self.pending_confirmations.lock().unwrap().remove(&req_id);
+        let _ = self.audit.log(
+            "confirmation_resolved",
+            &json!({ "request_id": req_id, "approved": approved }),
+            false,
+        );
         approved
     }
 
@@ -1201,6 +1290,7 @@ impl DaemonInner {
                 ttl_ms: 20000,
                 allow_fallback: true,
                 enable_prompt_injection_detection: true,
+                record_session: None,
             };
             let (tx, rx) = oneshot::channel();
             let h = tokio::spawn(async move {
@@ -1271,7 +1361,7 @@ impl DaemonInner {
         }))
     }
 
-    async fn rpc_step_action(&self, params: &Value) -> Result<Value> {
+    async fn rpc_step_action(self: &Arc<Self>, params: &Value) -> Result<Value> {
         let action = params
             .get("action")
             .and_then(Value::as_str)
@@ -1325,7 +1415,7 @@ impl DaemonInner {
         }
 
         if verdict.action == "confirm" {
-            if self.hud_client_count() == 0 {
+            if !self.has_approval_sink() {
                 return Ok(json!({
                     "executed": false,
                     "verdict": "confirm_required",
@@ -1428,6 +1518,66 @@ impl DaemonInner {
             }
         }
 
+        let target_opt = params
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let virtual_req = params
+            .get("virtual_desktop")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if mode != "guide" && (target_opt.is_some() || (virtual_req && self.backend.platform_name() != "Hyprland")) {
+            let resolved = resolve_worker(
+                &self.settings,
+                target_opt,
+                virtual_req,
+                self.backend.platform_name(),
+            )?;
+            match resolved {
+                ResolvedWorker::RemoteMcp(cfg) => {
+                    let remote_args = json!({
+                        "goal": goal,
+                        "model_tier": params.get("model").and_then(Value::as_str).unwrap_or("fast"),
+                        "display_id": params.get("display").and_then(Value::as_str).unwrap_or("focused"),
+                        "max_steps": params.get("max_steps").and_then(Value::as_u64).unwrap_or(25),
+                        "wait": true,
+                    });
+                    return call_remote_mcp_tool(
+                        &cfg.url,
+                        &cfg.token,
+                        "acu_execute_task",
+                        &remote_args,
+                        120.0,
+                    )
+                    .await;
+                }
+                ResolvedWorker::WindowsSandbox(cfg_opt) => {
+                    if let Some(cfg) = cfg_opt {
+                        if !cfg.url.is_empty() {
+                            let remote_args = json!({
+                                "goal": goal,
+                                "model_tier": params.get("model").and_then(Value::as_str).unwrap_or("fast"),
+                                "max_steps": params.get("max_steps").and_then(Value::as_u64).unwrap_or(25),
+                                "wait": true,
+                            });
+                            return call_remote_mcp_tool(
+                                &cfg.url,
+                                &cfg.token,
+                                "acu_execute_task",
+                                &remote_args,
+                                120.0,
+                            )
+                            .await;
+                        }
+                    }
+                    bail!("Windows Sandbox worker requires a running `.wsb` sandbox URL in settings.workers (use `acu_hal::windows_sandbox::build_wsb_manifest` or `packaging/windows/setup-hyperv-worker.ps1`).");
+                }
+                ResolvedWorker::HyprlandVirtual | ResolvedWorker::Local => {}
+            }
+        }
+
         let default_tier = "fast";
         let opts = RunOptions {
             mode: mode.clone(),
@@ -1461,6 +1611,10 @@ impl DaemonInner {
                 .get("enable_prompt_injection_detection")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            record_session: params
+                .get("record_session")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
         };
 
         if mode == "guide" {
@@ -1829,6 +1983,43 @@ impl DaemonInner {
                 self.broadcast_guide_state();
                 Ok(json!({ "ok": true, "auto_advance": enabled }))
             }
+            "core.pendingConfirmations" => {
+                let details: Vec<Value> = self
+                    .pending_confirmations
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .map(|p| p.info.clone())
+                    .collect();
+                Ok(json!({ "pending": details }))
+            }
+            "core.resolveApprovalToken" => {
+                let req_id = params.get("request_id").and_then(Value::as_str).unwrap_or("");
+                let decision = params.get("decision").and_then(Value::as_str).unwrap_or("");
+                let exp = params.get("exp").and_then(Value::as_u64).unwrap_or(0);
+                let sig = params.get("sig").and_then(Value::as_str).unwrap_or("");
+                if !self.approval_signer.verify(req_id, decision, exp, sig) {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "Approval token is invalid or expired.",
+                    }));
+                }
+                let approved = decision == "approve";
+                let found = self.resolve_pending_confirmation(req_id, approved);
+                if found {
+                    Ok(json!({ "ok": true, "request_id": req_id, "approved": approved }))
+                } else {
+                    Ok(json!({ "ok": false, "error": "Approval request already resolved or unknown." }))
+                }
+            }
+            "core.registerEventSubscriber" => {
+                self.event_subscribers
+                    .lock()
+                    .unwrap()
+                    .insert(client_id, client_tx.clone());
+                Ok(json!({ "subscribed": true }))
+            }
+            "core.listWorkers" => Ok(list_workers_json(&self.settings, self.backend.platform_name())),
             "core.listDisplays" => Ok(serde_json::to_value(self.backend.list_displays().await?)?),
             "core.confirmAction" => {
                 let req_id = params

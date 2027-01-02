@@ -15,6 +15,9 @@ base64.workspace = true
 anyhow.workspace = true
 uuid.workspace = true
 libc.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+chrono.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

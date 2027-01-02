@@ -3,6 +3,7 @@
 mod lifecycle;
 mod shortcut;
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -21,9 +22,14 @@ use acu_proto::config::{get_audit_dir, get_socket_path, resolve_api_key};
 use acu_proto::ipc::send_ipc_request;
 use acu_proto::models::{ConfirmationRequest, DEFAULT_LIVE_MODEL};
 use acu_proto::settings::SettingsManager;
+use acu_proto::skills::CompiledSkill;
 use acu_providers::gemini_interactions::ping_gemini_interactions;
 use acu_providers::gemini_live::probe_live_ws;
+use acu_providers::recorder::{get_recordings_dir, import_playwright_json, load_trace_jsonl};
 use acu_providers::runner::{ComputerUseRunner, ConfirmCallback, RunOptions, RunnerEventCallback};
+use acu_providers::skill_compiler::{
+    compile_trace_to_skill, get_skills_dir, replay_skill, save_compiled_skill,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Tier {
@@ -74,6 +80,86 @@ enum LiveAction {
     Status,
 }
 
+#[derive(Subcommand)]
+enum ApprovalsAction {
+    /// List pending approval requests
+    List,
+    /// Approve a pending request by ID
+    Approve {
+        /// Request ID from `acu approvals list`
+        request_id: String,
+    },
+    /// Deny a pending request by ID
+    Deny {
+        /// Request ID from `acu approvals list`
+        request_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkersAction {
+    /// List configured local and remote worker targets
+    List,
+}
+
+#[derive(Subcommand)]
+enum RecordAction {
+    /// Start passive Hyprland window/event recording
+    Start {
+        /// Output trace JSONL path (defaults under recordings dir)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Maximum recording duration in seconds
+        #[arg(long = "max-seconds", default_value_t = 120)]
+        max_seconds: u64,
+    },
+    /// Convert a Playwright trace/actions JSON file into an ACU trace JSONL
+    ImportPlaywright {
+        /// Input Playwright JSON file
+        input: PathBuf,
+        /// Output trace JSONL path
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Compile a recorded trace JSONL into a reusable skill + SKILL.md
+    Compile {
+        /// Path to recorded trace JSONL
+        trace: PathBuf,
+        /// Skill slug (letters, numbers, '-', '_')
+        #[arg(long)]
+        name: String,
+        /// Short human-readable skill description
+        #[arg(long, default_value = "Compiled ACU desktop workflow")]
+        description: String,
+        /// Literal-to-variable substitution as `literal=var_name` (repeatable)
+        #[arg(long = "param")]
+        params: Vec<String>,
+        /// Also write an Antigravity SKILL.md under this root directory
+        #[arg(long = "agy-skill-root")]
+        agy_skill_root: Option<PathBuf>,
+    },
+    /// List compiled ACU skills
+    List,
+    /// Replay a compiled skill deterministically with vision fallback on drift
+    Run {
+        /// Skill slug
+        slug: String,
+        /// Runtime variable as `key=value` (repeatable)
+        #[arg(long = "var")]
+        vars: Vec<String>,
+        /// Target display name or 'focused'
+        #[arg(long, default_value = "focused")]
+        display: String,
+        /// Disable vision fallback on UI drift
+        #[arg(long = "no-vision-fallback")]
+        no_vision_fallback: bool,
+    },
+}
+
 #[derive(Parser)]
 #[command(name = "acu", about = "Antigravity Computer Use CLI", version)]
 struct Cli {
@@ -122,6 +208,12 @@ enum Commands {
         /// Run on isolated headless ACU-Virtual display
         #[arg(long = "virtual")]
         virtual_desktop: bool,
+        /// Target worker name from settings.workers (e.g. devkit-hyperv, win-sandbox)
+        #[arg(long)]
+        target: Option<String>,
+        /// Record executed actions into a reusable trace JSONL session
+        #[arg(long)]
+        record: Option<String>,
         #[arg(long = "max-steps", default_value_t = 25)]
         max_steps: usize,
         /// Auto-approve confirmation prompts
@@ -141,7 +233,7 @@ enum Commands {
     Guide {
         /// What you want highlighted or explained on screen
         question: String,
-        #[arg(long, value_enum, default_value_t = Tier::Balanced)]
+        #[arg(long, value_enum, default_value_t = Tier::Fast)]
         tier: Tier,
         /// Explicit Gemini model ID (overrides --tier)
         #[arg(long)]
@@ -217,6 +309,26 @@ enum Commands {
     Stop,
     /// Show live daemon status
     Status,
+    /// Manage pending SafetyGatekeeper approval prompts
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalsAction,
+    },
+    /// Inspect configured execution workers (local, virtual, remote MCP)
+    Workers {
+        #[command(subcommand)]
+        action: WorkersAction,
+    },
+    /// Record passive sessions or import Playwright traces
+    Record {
+        #[command(subcommand)]
+        action: RecordAction,
+    },
+    /// Compile, list, and replay deterministic "Show-It-Once" skills
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -490,13 +602,15 @@ async fn cmd_run(
     model: Option<String>,
     display: String,
     virtual_desktop: bool,
+    target: Option<String>,
+    record: Option<String>,
     max_steps: usize,
     yes: bool,
     no_fallback: bool,
     no_injection_scan: bool,
     hud: bool,
 ) -> Result<i32> {
-    let mut use_daemon = hud;
+    let mut use_daemon = hud || target.is_some();
     if !use_daemon {
         if let Ok(st) =
             send_ipc_request("core.status", None, None, Duration::from_millis(350)).await
@@ -511,19 +625,26 @@ async fn cmd_run(
 
     if use_daemon {
         lifecycle::ensure_daemon_and_hud(true, false).await?;
+        let mut params = json!({
+            "goal": goal,
+            "mode": "execute",
+            "model": model_arg,
+            "display": display,
+            "virtual_desktop": virtual_desktop,
+            "max_steps": max_steps,
+            "allow_fallback": !no_fallback,
+            "enable_prompt_injection_detection": !no_injection_scan,
+            "wait": true,
+        });
+        if let Some(t) = target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            params["target"] = json!(t);
+        }
+        if let Some(r) = record.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            params["record_session"] = json!(r);
+        }
         let res_dict = send_ipc_request(
             "core.submitPrompt",
-            Some(json!({
-                "goal": goal,
-                "mode": "execute",
-                "model": model_arg,
-                "display": display,
-                "virtual_desktop": virtual_desktop,
-                "max_steps": max_steps,
-                "allow_fallback": !no_fallback,
-                "enable_prompt_injection_detection": !no_injection_scan,
-                "wait": true,
-            })),
+            Some(params),
             None,
             Duration::from_secs(300),
         )
@@ -630,6 +751,7 @@ async fn cmd_run(
         ttl_ms: 20000,
         allow_fallback: !no_fallback,
         enable_prompt_injection_detection: !no_injection_scan,
+        record_session: record,
     };
 
     let res = runner.execute(&goal, opts).await;
@@ -806,6 +928,226 @@ async fn cmd_live(
     Ok(0)
 }
 
+fn parse_kv_pairs(items: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for item in items {
+        let Some((k, v)) = item.split_once('=') else {
+            bail!("Expected KEY=VALUE format, got: {item}");
+        };
+        out.push((k.trim().to_string(), v.trim().to_string()));
+    }
+    Ok(out)
+}
+
+async fn cmd_approvals(action: ApprovalsAction) -> Result<i32> {
+    match action {
+        ApprovalsAction::List => {
+            let res = send_ipc_request(
+                "core.pendingConfirmations",
+                None,
+                None,
+                Duration::from_secs(5),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(0)
+        }
+        ApprovalsAction::Approve { request_id } => {
+            let res = send_ipc_request(
+                "core.resolveConfirmation",
+                Some(json!({"request_id": request_id, "approved": true})),
+                None,
+                Duration::from_secs(5),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(0)
+        }
+        ApprovalsAction::Deny { request_id } => {
+            let res = send_ipc_request(
+                "core.resolveConfirmation",
+                Some(json!({"request_id": request_id, "approved": false})),
+                None,
+                Duration::from_secs(5),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(0)
+        }
+    }
+}
+
+async fn cmd_workers(action: WorkersAction) -> Result<i32> {
+    match action {
+        WorkersAction::List => {
+            if let Ok(res) =
+                send_ipc_request("core.listWorkers", None, None, Duration::from_secs(3)).await
+            {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(0);
+            }
+            let mgr = SettingsManager::new(None);
+            let workers = mgr.get_workers();
+            let list: Vec<Value> = workers
+                .into_iter()
+                .map(|w| json!({
+                    "id": w.id,
+                    "name": w.name,
+                    "kind": w.kind,
+                    "url": w.url,
+                    "is_default_virtual": w.is_default_virtual,
+                    "enabled": w.enabled,
+                }))
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&json!({"workers": list}))?);
+            Ok(0)
+        }
+    }
+}
+
+async fn cmd_record(action: RecordAction) -> Result<i32> {
+    match action {
+        RecordAction::Start { out, max_seconds } => {
+            let rec_dir = out.unwrap_or_else(|| {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                get_recordings_dir().join(format!("session-{ts}"))
+            });
+            #[cfg(unix)]
+            {
+                println!(
+                    "Recording Hyprland window/workspace events for up to {max_seconds}s to {} (Ctrl+C to stop)...",
+                    rec_dir.display()
+                );
+                let entries = acu_hal::recorder::record_hyprland_events(250, max_seconds).await?;
+                let path = acu_hal::recorder::write_trace_jsonl(&rec_dir, &entries)?;
+                println!("Saved {} events to {}", entries.len(), path.display());
+                Ok(0)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (rec_dir, max_seconds);
+                bail!("Passive Hyprland event recording is only supported on Linux/Hyprland; use `acu run --record <session>` or `acu record import-playwright`.");
+            }
+        }
+        RecordAction::ImportPlaywright { input, out } => {
+            let raw = fs::read_to_string(&input)
+                .with_context(|| format!("Failed to read {}", input.display()))?;
+            let entries = import_playwright_json(&raw)?;
+            let rec_dir = out.unwrap_or_else(|| {
+                let stem = input
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("playwright");
+                get_recordings_dir().join(stem)
+            });
+            let path = acu_hal::recorder::write_trace_jsonl(&rec_dir, &entries)?;
+            println!(
+                "Imported {} Playwright actions to {}",
+                entries.len(),
+                path.display()
+            );
+            Ok(0)
+        }
+    }
+}
+
+async fn cmd_skill(action: SkillAction) -> Result<i32> {
+    match action {
+        SkillAction::Compile {
+            trace,
+            name,
+            description,
+            params,
+            agy_skill_root,
+        } => {
+            let entries = load_trace_jsonl(&trace)?;
+            let replacements = parse_kv_pairs(&params)?;
+            let skill = compile_trace_to_skill(&entries, &name, &description, &replacements)?;
+            let (wf_path, md_path) =
+                save_compiled_skill(&skill, None, agy_skill_root.as_deref())?;
+            println!("Compiled skill '{}' ({} steps)", skill.slug, skill.steps.len());
+            println!("  workflow: {}", wf_path.display());
+            if let Some(p) = md_path {
+                println!("  SKILL.md: {}", p.display());
+            }
+            Ok(0)
+        }
+        SkillAction::List => {
+            let dir = get_skills_dir();
+            let mut skills = Vec::new();
+            if dir.is_dir() {
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let wf = entry.path().join("workflow.acu.json");
+                    if wf.is_file() {
+                        if let Ok(raw) = fs::read_to_string(&wf) {
+                            if let Ok(sk) = serde_json::from_str::<CompiledSkill>(&raw) {
+                                skills.push(json!({
+                                    "slug": sk.slug,
+                                    "description": sk.description,
+                                    "steps": sk.steps.len(),
+                                    "parameters": sk.parameters,
+                                    "path": wf.to_string_lossy(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&json!({"skills": skills}))?);
+            Ok(0)
+        }
+        SkillAction::Run {
+            slug,
+            vars,
+            display,
+            no_vision_fallback,
+        } => {
+            let wf_path = get_skills_dir().join(&slug).join("workflow.acu.json");
+            let raw = fs::read_to_string(&wf_path)
+                .with_context(|| format!("Skill not found: {}", wf_path.display()))?;
+            let skill: CompiledSkill = serde_json::from_str(&raw)?;
+            let var_map: HashMap<String, String> = parse_kv_pairs(&vars)?.into_iter().collect();
+
+            let backend = create_backend();
+            let fallback_runner = if no_vision_fallback {
+                None
+            } else {
+                let audit = Arc::new(AuditLogger::new(None)?);
+                let settings = Arc::new(SettingsManager::new(None));
+                Some(ComputerUseRunner::new(
+                    create_backend(),
+                    audit,
+                    settings,
+                    None,
+                    None,
+                ))
+            };
+            let report = replay_skill(
+                &skill,
+                &var_map,
+                backend.as_ref(),
+                fallback_runner.as_ref(),
+                &display,
+            )
+            .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "slug": skill.slug,
+                    "deterministic_steps": report.deterministic_steps,
+                    "vision_fallback_steps": report.vision_fallback_steps,
+                    "stopped_reason": report.stopped_reason,
+                }))?
+            );
+            Ok(if report.stopped_reason.is_none() { 0 } else { 2 })
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -841,6 +1183,8 @@ async fn main() -> Result<()> {
             model,
             display,
             virtual_desktop,
+            target,
+            record,
             max_steps,
             yes,
             no_fallback,
@@ -853,6 +1197,8 @@ async fn main() -> Result<()> {
                 model,
                 display,
                 virtual_desktop,
+                target,
+                record,
                 max_steps,
                 yes,
                 no_fallback,
@@ -927,6 +1273,10 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&st)?);
             0
         }
+        Commands::Approvals { action } => cmd_approvals(action).await?,
+        Commands::Workers { action } => cmd_workers(action).await?,
+        Commands::Record { action } => cmd_record(action).await?,
+        Commands::Skill { action } => cmd_skill(action).await?,
     };
     if code != 0 {
         std::process::exit(code);

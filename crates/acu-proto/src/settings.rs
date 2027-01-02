@@ -14,7 +14,10 @@ use uuid::Uuid;
 
 use crate::config::{ensure_private_dir, get_settings_path, open_private_file, resolve_api_key};
 use crate::models::{model_for_tier, DEFAULT_LIVE_MODEL};
-use crate::url_guard::{has_control_chars, normalize_base_url, validate_secret_no_control_chars};
+use crate::url_guard::{
+    has_control_chars, mask_webhook_url, normalize_base_url, validate_secret_no_control_chars,
+    validate_webhook_url,
+};
 
 static HEX_COLOR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^#[0-9a-fA-F]{6}$").unwrap());
 
@@ -206,6 +209,17 @@ pub fn default_settings() -> Value {
             "balanced": {"provider": "gemini", "model": model_for_tier("balanced")},
             "reasoning": {"provider": "gemini", "model": model_for_tier("reasoning")},
             "lite": {"provider": "gemini", "model": model_for_tier("lite")}
+        },
+        "approvals": {
+            "timeout_s": 120,
+            "callback_base_url": "",
+            "channels": []
+        },
+        "workers": [],
+        "mcp_http": {
+            "bind": "127.0.0.1:8787",
+            "token": "",
+            "allowed_origins": []
         }
     })
 }
@@ -361,9 +375,217 @@ fn merge_loaded(raw: &Value) -> Value {
                 Value::String(model_for_tier("balanced").to_string());
         }
     }
+    // Merge approvals config
+    if let Some(ap) = obj.get("approvals").and_then(Value::as_object) {
+        if let Some(t) = ap.get("timeout_s").and_then(Value::as_u64) {
+            data["approvals"]["timeout_s"] = json!(t.clamp(10, 600));
+        }
+        if let Some(cb) = ap.get("callback_base_url").and_then(Value::as_str) {
+            let trimmed = cb.trim();
+            if trimmed.is_empty() {
+                data["approvals"]["callback_base_url"] = Value::String(String::new());
+            } else if let Ok(norm) = normalize_base_url(trimmed) {
+                data["approvals"]["callback_base_url"] = Value::String(norm);
+            }
+        }
+        if let Some(chs) = ap.get("channels").and_then(Value::as_array) {
+            let mut clean_chs = Vec::new();
+            let mut seen = HashSet::new();
+            for ch in chs {
+                let Some(co) = ch.as_object() else { continue };
+                let cid = co
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("ch-{}", &Uuid::new_v4().simple().to_string()[..8]));
+                if !seen.insert(cid.clone()) {
+                    continue;
+                }
+                let kind = co
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("google_chat")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(
+                    kind.as_str(),
+                    "google_chat" | "ms_teams" | "ntfy" | "generic_webhook"
+                ) {
+                    continue;
+                }
+                let raw_url = co.get("webhook_url").and_then(Value::as_str).unwrap_or("").trim();
+                let webhook_url = if raw_url.is_empty() {
+                    String::new()
+                } else if let Ok(u) = validate_webhook_url(raw_url) {
+                    u
+                } else {
+                    continue;
+                };
+                let mut secret = co
+                    .get("secret")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if has_control_chars(&secret) {
+                    secret.clear();
+                }
+                let name = co
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&cid)
+                    .to_string();
+                let enabled = co.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                clean_chs.push(json!({
+                    "id": cid,
+                    "name": name,
+                    "kind": kind,
+                    "webhook_url": webhook_url,
+                    "secret": secret,
+                    "enabled": enabled
+                }));
+            }
+            data["approvals"]["channels"] = Value::Array(clean_chs);
+        }
+    }
+
+    // Merge workers config
+    if let Some(ws) = obj.get("workers").and_then(Value::as_array) {
+        let mut clean_ws = Vec::new();
+        let mut seen = HashSet::new();
+        for w in ws {
+            let Some(wo) = w.as_object() else { continue };
+            let wid = wo
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("wk-{}", &Uuid::new_v4().simple().to_string()[..8]));
+            if !seen.insert(wid.clone()) {
+                continue;
+            }
+            let kind = wo
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("remote_mcp")
+                .trim()
+                .to_ascii_lowercase();
+            if !matches!(
+                kind.as_str(),
+                "local" | "hyprland_virtual" | "remote_mcp" | "hyperv_vm" | "windows_sandbox"
+            ) {
+                continue;
+            }
+            let raw_url = wo.get("url").and_then(Value::as_str).unwrap_or("").trim();
+            let url = if raw_url.is_empty() {
+                String::new()
+            } else if let Ok(u) = normalize_base_url(raw_url) {
+                u
+            } else {
+                continue;
+            };
+            let mut token = wo
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if has_control_chars(&token) {
+                token.clear();
+            }
+            let name = wo
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&wid)
+                .to_string();
+            let is_default_virtual = wo
+                .get("is_default_virtual")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let enabled = wo.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            clean_ws.push(json!({
+                "id": wid,
+                "name": name,
+                "kind": kind,
+                "url": url,
+                "token": token,
+                "is_default_virtual": is_default_virtual,
+                "enabled": enabled
+            }));
+        }
+        data["workers"] = Value::Array(clean_ws);
+    }
+
+    // Merge mcp_http config
+    if let Some(mh) = obj.get("mcp_http").and_then(Value::as_object) {
+        if let Some(b) = mh.get("bind").and_then(Value::as_str).map(str::trim) {
+            if !b.is_empty() && !has_control_chars(b) {
+                data["mcp_http"]["bind"] = Value::String(b.to_string());
+            }
+        }
+        if let Some(t) = mh.get("token").and_then(Value::as_str) {
+            let trimmed = t.trim();
+            if !has_control_chars(trimmed) {
+                data["mcp_http"]["token"] = Value::String(trimmed.to_string());
+            }
+        }
+        if let Some(origins) = mh.get("allowed_origins").and_then(Value::as_array) {
+            let clean: Vec<Value> = origins
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !has_control_chars(s))
+                .map(|s| Value::String(s.to_string()))
+                .collect();
+            data["mcp_http"]["allowed_origins"] = Value::Array(clean);
+        }
+    }
+
     data["settings_version"] = json!(2);
 
     data
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalChannelConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub webhook_url: String,
+    pub secret: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalsConfig {
+    pub timeout_s: u64,
+    pub callback_base_url: String,
+    pub channels: Vec<ApprovalChannelConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub url: String,
+    pub token: String,
+    pub is_default_virtual: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpHttpConfig {
+    pub bind: String,
+    pub token: String,
+    pub allowed_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -541,6 +763,51 @@ impl SettingsManager {
             }
         }
         let routes = guard["tier_routes"].clone();
+        let mut public_channels = Vec::new();
+        if let Some(chs) = guard.pointer("/approvals/channels").and_then(Value::as_array) {
+            for ch in chs {
+                let raw_url = ch.get("webhook_url").and_then(Value::as_str).unwrap_or("");
+                let secret = ch.get("secret").and_then(Value::as_str).unwrap_or("");
+                public_channels.push(json!({
+                    "id": ch["id"],
+                    "name": ch["name"],
+                    "kind": ch["kind"],
+                    "webhook_url_masked": mask_webhook_url(raw_url),
+                    "has_webhook_url": !raw_url.trim().is_empty(),
+                    "has_secret": !secret.trim().is_empty(),
+                    "secret_masked": mask_secret(secret),
+                    "enabled": ch.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                }));
+            }
+        }
+        let approvals_public = json!({
+            "timeout_s": guard.pointer("/approvals/timeout_s").and_then(Value::as_u64).unwrap_or(120),
+            "callback_base_url": guard.pointer("/approvals/callback_base_url").and_then(Value::as_str).unwrap_or(""),
+            "channels": public_channels
+        });
+        let mut public_workers = Vec::new();
+        if let Some(ws) = guard.get("workers").and_then(Value::as_array) {
+            for w in ws {
+                let tok = w.get("token").and_then(Value::as_str).unwrap_or("");
+                public_workers.push(json!({
+                    "id": w["id"],
+                    "name": w["name"],
+                    "kind": w["kind"],
+                    "url": w["url"],
+                    "has_token": !tok.trim().is_empty(),
+                    "token_masked": mask_secret(tok),
+                    "is_default_virtual": w.get("is_default_virtual").and_then(Value::as_bool).unwrap_or(false),
+                    "enabled": w.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                }));
+            }
+        }
+        let mcp_tok = guard.pointer("/mcp_http/token").and_then(Value::as_str).unwrap_or("");
+        let mcp_http_public = json!({
+            "bind": guard.pointer("/mcp_http/bind").and_then(Value::as_str).unwrap_or("127.0.0.1:8787"),
+            "has_token": !mcp_tok.trim().is_empty(),
+            "token_masked": mask_secret(mcp_tok),
+            "allowed_origins": guard.pointer("/mcp_http/allowed_origins").cloned().unwrap_or_else(|| json!([]))
+        });
         drop(guard);
 
         let masked_source = if !stored_key.is_empty() {
@@ -562,6 +829,9 @@ impl SettingsManager {
             },
             "endpoints": public_eps,
             "tier_routes": routes,
+            "approvals": approvals_public,
+            "workers": public_workers,
+            "mcp_http": mcp_http_public,
             "presets": theme_presets(),
             "color_keys": theme_color_keys(),
             "endpoint_templates": endpoint_templates()
@@ -744,11 +1014,327 @@ impl SettingsManager {
                 }
             }
 
+            if let Some(ap) = pobj.get("approvals").and_then(Value::as_object) {
+                if let Some(t) = ap.get("timeout_s").and_then(Value::as_u64) {
+                    next["approvals"]["timeout_s"] = json!(t.clamp(10, 600));
+                }
+                if let Some(cb) = ap.get("callback_base_url").and_then(Value::as_str) {
+                    let trimmed = cb.trim();
+                    if trimmed.is_empty() {
+                        next["approvals"]["callback_base_url"] = Value::String(String::new());
+                    } else {
+                        next["approvals"]["callback_base_url"] =
+                            Value::String(normalize_base_url(trimmed)?);
+                    }
+                }
+                if let Some(chs) = ap.get("channels").and_then(Value::as_array) {
+                    let mut existing_urls: HashMap<String, String> = HashMap::new();
+                    let mut existing_secrets: HashMap<String, String> = HashMap::new();
+                    if let Some(cur) = next.pointer("/approvals/channels").and_then(Value::as_array) {
+                        for c in cur {
+                            if let Some(id) = c.get("id").and_then(Value::as_str) {
+                                existing_urls.insert(
+                                    id.to_string(),
+                                    c.get("webhook_url").and_then(Value::as_str).unwrap_or("").to_string(),
+                                );
+                                existing_secrets.insert(
+                                    id.to_string(),
+                                    c.get("secret").and_then(Value::as_str).unwrap_or("").to_string(),
+                                );
+                            }
+                        }
+                    }
+                    let mut next_chs = Vec::new();
+                    let mut seen = HashSet::new();
+                    for item in chs {
+                        let Some(co) = item.as_object() else { continue };
+                        let cid = co
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("ch-{}", &Uuid::new_v4().simple().to_string()[..8]));
+                        if !seen.insert(cid.clone()) {
+                            continue;
+                        }
+                        let kind = co
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("google_chat")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if !matches!(
+                            kind.as_str(),
+                            "google_chat" | "ms_teams" | "ntfy" | "generic_webhook"
+                        ) {
+                            anyhow::bail!("Unsupported approval channel kind: {kind:?}");
+                        }
+                        let webhook_url = if let Some(u) = co.get("webhook_url").and_then(Value::as_str) {
+                            let t = u.trim();
+                            if t.is_empty() {
+                                existing_urls.get(&cid).cloned().unwrap_or_default()
+                            } else {
+                                validate_webhook_url(t)?
+                            }
+                        } else {
+                            existing_urls.get(&cid).cloned().unwrap_or_default()
+                        };
+                        let secret = if co.get("clear_secret").and_then(Value::as_bool).unwrap_or(false) {
+                            String::new()
+                        } else if let Some(s) = co.get("secret").and_then(Value::as_str) {
+                            let t = s.trim();
+                            if t.is_empty() {
+                                existing_secrets.get(&cid).cloned().unwrap_or_default()
+                            } else {
+                                validate_secret_no_control_chars(t)?
+                            }
+                        } else {
+                            existing_secrets.get(&cid).cloned().unwrap_or_default()
+                        };
+                        let name = co
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&cid)
+                            .to_string();
+                        let enabled = co.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        next_chs.push(json!({
+                            "id": cid,
+                            "name": name,
+                            "kind": kind,
+                            "webhook_url": webhook_url,
+                            "secret": secret,
+                            "enabled": enabled
+                        }));
+                    }
+                    next["approvals"]["channels"] = Value::Array(next_chs);
+                }
+            }
+
+            if let Some(ws) = pobj.get("workers").and_then(Value::as_array) {
+                let mut existing_tokens: HashMap<String, String> = HashMap::new();
+                if let Some(cur) = next.get("workers").and_then(Value::as_array) {
+                    for w in cur {
+                        if let Some(id) = w.get("id").and_then(Value::as_str) {
+                            existing_tokens.insert(
+                                id.to_string(),
+                                w.get("token").and_then(Value::as_str).unwrap_or("").to_string(),
+                            );
+                        }
+                    }
+                }
+                let mut next_ws = Vec::new();
+                let mut seen = HashSet::new();
+                for item in ws {
+                    let Some(wo) = item.as_object() else { continue };
+                    let wid = wo
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("wk-{}", &Uuid::new_v4().simple().to_string()[..8]));
+                    if !seen.insert(wid.clone()) {
+                        continue;
+                    }
+                    let kind = wo
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("remote_mcp")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !matches!(
+                        kind.as_str(),
+                        "local" | "hyprland_virtual" | "remote_mcp" | "hyperv_vm" | "windows_sandbox"
+                    ) {
+                        anyhow::bail!("Unsupported worker kind: {kind:?}");
+                    }
+                    let raw_url = wo.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                    let url = if raw_url.is_empty() {
+                        String::new()
+                    } else {
+                        normalize_base_url(raw_url)?
+                    };
+                    let token = if wo.get("clear_token").and_then(Value::as_bool).unwrap_or(false) {
+                        String::new()
+                    } else if let Some(t) = wo.get("token").and_then(Value::as_str) {
+                        let tr = t.trim();
+                        if tr.is_empty() {
+                            existing_tokens.get(&wid).cloned().unwrap_or_default()
+                        } else {
+                            validate_secret_no_control_chars(tr)?
+                        }
+                    } else {
+                        existing_tokens.get(&wid).cloned().unwrap_or_default()
+                    };
+                    let name = wo
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&wid)
+                        .to_string();
+                    let is_default_virtual = wo
+                        .get("is_default_virtual")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let enabled = wo.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    next_ws.push(json!({
+                        "id": wid,
+                        "name": name,
+                        "kind": kind,
+                        "url": url,
+                        "token": token,
+                        "is_default_virtual": is_default_virtual,
+                        "enabled": enabled
+                    }));
+                }
+                next["workers"] = Value::Array(next_ws);
+            }
+
+            if let Some(mh) = pobj.get("mcp_http").and_then(Value::as_object) {
+                if let Some(b) = mh.get("bind").and_then(Value::as_str).map(str::trim) {
+                    if !b.is_empty() {
+                        if has_control_chars(b) {
+                            anyhow::bail!("mcp_http.bind must not contain control characters.");
+                        }
+                        next["mcp_http"]["bind"] = Value::String(b.to_string());
+                    }
+                }
+                if mh.get("clear_token").and_then(Value::as_bool).unwrap_or(false) {
+                    next["mcp_http"]["token"] = Value::String(String::new());
+                } else if let Some(t) = mh.get("token").and_then(Value::as_str) {
+                    let tr = t.trim();
+                    if !tr.is_empty() {
+                        next["mcp_http"]["token"] =
+                            Value::String(validate_secret_no_control_chars(tr)?);
+                    }
+                }
+                if let Some(origins) = mh.get("allowed_origins").and_then(Value::as_array) {
+                    let clean: Vec<Value> = origins
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !has_control_chars(s))
+                        .map(|s| Value::String(s.to_string()))
+                        .collect();
+                    next["mcp_http"]["allowed_origins"] = Value::Array(clean);
+                }
+            }
+
             self.save_locked(&next)?;
             *guard = next;
         }
 
         Ok(self.to_public_dict())
+    }
+
+    pub fn get_approvals_config(&self) -> ApprovalsConfig {
+        let guard = self.data.read().unwrap();
+        let timeout_s = guard
+            .pointer("/approvals/timeout_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(120)
+            .clamp(10, 600);
+        let callback_base_url = guard
+            .pointer("/approvals/callback_base_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut channels = Vec::new();
+        if let Some(chs) = guard.pointer("/approvals/channels").and_then(Value::as_array) {
+            for c in chs {
+                channels.push(ApprovalChannelConfig {
+                    id: c.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                    name: c.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                    kind: c
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("google_chat")
+                        .to_string(),
+                    webhook_url: c
+                        .get("webhook_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    secret: c.get("secret").and_then(Value::as_str).unwrap_or("").to_string(),
+                    enabled: c.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                });
+            }
+        }
+        ApprovalsConfig {
+            timeout_s,
+            callback_base_url,
+            channels,
+        }
+    }
+
+    pub fn get_workers(&self) -> Vec<WorkerConfig> {
+        let guard = self.data.read().unwrap();
+        let mut out = Vec::new();
+        if let Some(ws) = guard.get("workers").and_then(Value::as_array) {
+            for w in ws {
+                out.push(WorkerConfig {
+                    id: w.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                    name: w.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                    kind: w
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("remote_mcp")
+                        .to_string(),
+                    url: w.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+                    token: w.get("token").and_then(Value::as_str).unwrap_or("").to_string(),
+                    is_default_virtual: w
+                        .get("is_default_virtual")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    enabled: w.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn get_default_virtual_worker(&self) -> Option<WorkerConfig> {
+        let workers = self.get_workers();
+        workers
+            .iter()
+            .find(|w| w.enabled && w.is_default_virtual)
+            .cloned()
+            .or_else(|| {
+                workers
+                    .into_iter()
+                    .find(|w| w.enabled && matches!(w.kind.as_str(), "hyperv_vm" | "windows_sandbox"))
+            })
+    }
+
+    pub fn get_mcp_http_config(&self) -> McpHttpConfig {
+        let guard = self.data.read().unwrap();
+        McpHttpConfig {
+            bind: guard
+                .pointer("/mcp_http/bind")
+                .and_then(Value::as_str)
+                .unwrap_or("127.0.0.1:8787")
+                .to_string(),
+            token: guard
+                .pointer("/mcp_http/token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            allowed_origins: guard
+                .pointer("/mcp_http/allowed_origins")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
     }
 
     pub fn resolve_tier(&self, tier_or_model: Option<&str>) -> (String, String, Option<EndpointConfig>) {

@@ -95,6 +95,7 @@ jobs:
           }
           Copy-Item -Force "packaging\windows\install.ps1" $stage
           Copy-Item -Force "packaging\windows\uninstall.ps1" $stage
+          Copy-Item -Force "packaging\windows\setup-hyperv-worker.ps1" $stage
           Copy-Item -Force "packaging\windows\README-WINDOWS.txt" $stage
           Copy-Item -Force "LICENSE" $stage
 
@@ -108,6 +109,103 @@ jobs:
         with:
           name: acu-windows-x64
           path: dist/acu-windows-x64.zip
+
+  build-windows-arm64:
+    name: Build Windows ARM64 Bundle (Dev Kit 2023)
+    runs-on: windows-11-arm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Typecheck and build Control Center MCP App
+        working-directory: mcp-app
+        run: |
+          npm install
+          npm run typecheck
+          npm run build
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Rust release binaries (ARM64)
+        run: cargo build --release --workspace --target aarch64-pc-windows-msvc
+
+      - name: Install Qt 6.8 ARM64
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.*"
+          arch: "win64_msvc2022_arm64"
+
+      - name: Build acu-hud.exe (ARM64)
+        shell: pwsh
+        run: |
+          cmake -S hud -B build-hud -DCMAKE_BUILD_TYPE=Release -DACU_BUILD_TESTS=OFF
+          cmake --build build-hud --config Release --parallel
+
+      - name: Stage self-contained Windows ARM64 bundle and run windeployqt
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD "dist\acu-windows-arm64"
+          $binDir = Join-Path $stage "bin"
+          $pluginDir = Join-Path $stage "plugin"
+          New-Item -ItemType Directory -Force -Path $binDir, $pluginDir | Out-Null
+
+          foreach ($exe in @("acu.exe", "acu-daemon.exe", "acu-mcp.exe")) {
+            Copy-Item -Force "target\aarch64-pc-windows-msvc\release\$exe" (Join-Path $binDir $exe)
+          }
+
+          $hudCandidates = @(
+            "build-hud\Release\acu-hud.exe",
+            "build-hud\acu-hud.exe"
+          )
+          $hudExe = $hudCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $hudExe) {
+            throw "acu-hud.exe not found in build-hud"
+          }
+          Copy-Item -Force $hudExe (Join-Path $binDir "acu-hud.exe")
+
+          $windeployqtPath = (Get-Command windeployqt.exe -ErrorAction SilentlyContinue).Source
+          if (-not $windeployqtPath -and $env:QT_ROOT_DIR) {
+            $candidate = Join-Path $env:QT_ROOT_DIR "bin\windeployqt.exe"
+            if (Test-Path $candidate) { $windeployqtPath = $candidate }
+          }
+          if (-not $windeployqtPath) {
+            throw "windeployqt.exe not found on PATH or in QT_ROOT_DIR"
+          }
+          & $windeployqtPath --release --no-translations --qmldir "hud\src\qml" (Join-Path $binDir "acu-hud.exe")
+          if ($LASTEXITCODE -ne 0) {
+            throw "windeployqt failed with exit code $LASTEXITCODE"
+          }
+
+          foreach ($item in @("plugin.json", "README.md", "assets", "skills", "agents", "rules")) {
+            Copy-Item -Recurse -Force "plugin\$item" (Join-Path $pluginDir $item)
+          }
+          Copy-Item -Force "packaging\windows\install.ps1" $stage
+          Copy-Item -Force "packaging\windows\uninstall.ps1" $stage
+          Copy-Item -Force "packaging\windows\setup-hyperv-worker.ps1" $stage
+          Copy-Item -Force "packaging\windows\README-WINDOWS.txt" $stage
+          Copy-Item -Force "LICENSE" $stage
+
+          $zipPath = Join-Path $PWD "dist\acu-windows-arm64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Write-Host "Created $zipPath"
+          Get-Item $zipPath | Format-List Name, Length
+
+      - name: Upload Windows ARM64 bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: acu-windows-arm64
+          path: dist/acu-windows-arm64.zip
 
   build-linux-x64:
     name: Build Linux x86_64 Bundle (Arch / Omarchy)
@@ -169,7 +267,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows-x64, build-linux-x64]
+    needs: [build-windows-x64, build-windows-arm64, build-linux-x64]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
@@ -184,7 +282,7 @@ jobs:
         run: |
           cd release-assets
           ls -lh
-          sha256sum acu-linux-x86_64.tar.gz acu-windows-x64.zip > SHA256SUMS.txt
+          sha256sum acu-linux-x86_64.tar.gz acu-windows-x64.zip acu-windows-arm64.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -193,6 +291,7 @@ jobs:
           files: |
             release-assets/acu-linux-x86_64.tar.gz
             release-assets/acu-windows-x64.zip
+            release-assets/acu-windows-arm64.zip
             release-assets/SHA256SUMS.txt
           generate_release_notes: true
           body: |
@@ -207,6 +306,7 @@ jobs:
 
             ### Manual Download
             - **Windows x64 (`acu-windows-x64.zip`):** Self-contained bundle with Qt 6 runtime DLLs. Extract and run `install.ps1`.
+            - **Windows ARM64 (`acu-windows-arm64.zip`):** Self-contained bundle for Windows Dev Kit 2023 and ARM64 PCs. Extract and run `install.ps1` (or `setup-hyperv-worker.ps1` to register a Hyper-V worker).
             - **Linux x86_64 (`acu-linux-x86_64.tar.gz`):** Omarchy / Arch / Hyprland user-local bundle. Extract and run `./install.sh` (installs to `~/.local/bin`, `~/.config/systemd/user`, and `~/.gemini/config/plugins/acu`).
             - **macOS 14+:** Build from source for this release — see [INSTALL.md](https://github.com/bobscheller/acu/blob/main/INSTALL.md#step-2c--macos-14-build-from-source).
             - **Checksums:** Verify downloads against `SHA256SUMS.txt`.

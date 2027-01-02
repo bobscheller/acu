@@ -248,3 +248,83 @@ fn test_safety_gatekeeper_and_dotenv_resolution() {
     assert_eq!(k.as_deref(), Some("explicit-k"));
     assert_eq!(src, "flag");
 }
+
+
+#[test]
+fn webhook_url_validation_and_masking() {
+    use acu_proto::url_guard::{mask_webhook_url, validate_webhook_url};
+
+    let gchat = "https://chat.googleapis.com/v1/spaces/AAA/messages?key=AIzaSecret&token=TokVal";
+    assert_eq!(validate_webhook_url(gchat).unwrap(), gchat);
+    let masked = mask_webhook_url(gchat);
+    assert!(!masked.contains("AIzaSecret"));
+    assert!(!masked.contains("TokVal"));
+    assert!(masked.contains("key=<REDACTED>"));
+    assert!(masked.contains("token=<REDACTED>"));
+
+    // Loopback HTTP allowed for local tests
+    assert!(validate_webhook_url("http://127.0.0.1:9999/hook?t=1").is_ok());
+    assert!(validate_webhook_url("http://localhost:8080/hook").is_ok());
+
+    // Non-loopback HTTP, metadata IPs, embedded creds, fragments rejected
+    assert!(validate_webhook_url("http://example.com/hook").is_err());
+    assert!(validate_webhook_url("https://169.254.169.254/latest/meta-data").is_err());
+    assert!(validate_webhook_url("https://user:pass@example.com/hook").is_err());
+    assert!(validate_webhook_url("https://example.com/hook#frag").is_err());
+    assert!(validate_webhook_url("ftp://example.com/hook").is_err());
+}
+
+#[test]
+fn enterprise_settings_masking_and_skill_slugs() {
+    use acu_proto::skills::validate_skill_slug;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SettingsManager::new(Some(tmp.path().join("settings.json")));
+    let pub_val = mgr
+        .apply_update(&json!({
+            "approvals": {
+                "timeout_s": 90,
+                "callback_base_url": "https://omarchy.tailnet.ts.net",
+                "channels": [{
+                    "id": "gchat-1",
+                    "name": "Ops Chat",
+                    "kind": "google_chat",
+                    "webhook_url": "https://chat.googleapis.com/v1/spaces/X/messages?key=ksecret&token=tsecret",
+                    "enabled": true
+                }]
+            },
+            "workers": [{
+                "id": "devkit",
+                "name": "Dev Kit Hyper-V",
+                "kind": "hyperv_vm",
+                "url": "https://devkit-hyperv.tailnet.ts.net/mcp",
+                "token": "super-secret-worker-token",
+                "is_default_virtual": true,
+                "enabled": true
+            }],
+            "mcp_http": {
+                "bind": "127.0.0.1:8787",
+                "token": "super-secret-mcp-token",
+                "allowed_origins": ["https://omarchy.tailnet.ts.net"]
+            }
+        }))
+        .unwrap();
+
+    let rendered = pub_val.to_string();
+    assert!(!rendered.contains("ksecret"));
+    assert!(!rendered.contains("tsecret"));
+    assert!(!rendered.contains("super-secret-worker-token"));
+    assert!(!rendered.contains("super-secret-mcp-token"));
+    assert_eq!(pub_val["approvals"]["timeout_s"], 90);
+    assert_eq!(pub_val["workers"][0]["has_token"], true);
+    assert_eq!(pub_val["mcp_http"]["has_token"], true);
+
+    assert_eq!(mgr.get_default_virtual_worker().unwrap().id, "devkit");
+    assert_eq!(mgr.get_mcp_http_config().bind, "127.0.0.1:8787");
+
+    // Reject path traversal & invalid skill slugs
+    assert_eq!(validate_skill_slug("Open-Report_1").unwrap(), "open-report_1");
+    assert!(validate_skill_slug("../escape").is_err());
+    assert!(validate_skill_slug("a/b").is_err());
+    assert!(validate_skill_slug("").is_err());
+}

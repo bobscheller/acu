@@ -6,7 +6,9 @@ pub mod gemini_fast;
 pub mod gemini_interactions;
 pub mod gemini_live;
 pub mod openai_compat;
+pub mod recorder;
 pub mod runner;
+pub mod skill_compiler;
 pub mod video_stream;
 
 pub use fast_intent::{match_fast_intent, FastIntent};

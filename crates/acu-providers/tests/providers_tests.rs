@@ -1635,3 +1635,101 @@ async fn live_quick_tools_dispatch_directly() {
     }
     let _ = mgr.stop().await;
 }
+
+
+#[tokio::test]
+async fn session_recorder_redacts_sensitive_windows_and_compiles_skill() {
+    use acu_providers::recorder::{import_playwright_json, load_trace_jsonl, SessionRecorder};
+    use acu_providers::skill_compiler::{compile_trace_to_skill, replay_skill, save_compiled_skill};
+    use std::collections::HashMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rec = SessionRecorder::open_at_dir(tmp.path()).unwrap();
+
+    let safe_win = ActiveWindowInfo {
+        title: "Docs".to_string(),
+        app_class: "chromium".to_string(),
+        ..Default::default()
+    };
+    let vault_win = ActiveWindowInfo {
+        title: "1Password — Vault".to_string(),
+        app_class: "1password".to_string(),
+        ..Default::default()
+    };
+
+    rec.record_step(
+        "runner",
+        "type",
+        &json!({ "text": "https://example.com" }),
+        Some(&safe_win),
+        false,
+        None,
+        "Navigate to target site",
+    )
+    .unwrap();
+    rec.record_step(
+        "runner",
+        "type",
+        &json!({ "text": "super-secret-password" }),
+        Some(&vault_win),
+        true,
+        None,
+        "Enter password",
+    )
+    .unwrap();
+
+    let entries = load_trace_jsonl(rec.trace_path()).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[1].redacted);
+    assert!(!serde_json::to_string(&entries[1]).unwrap().contains("super-secret-password"));
+
+    let skill = compile_trace_to_skill(
+        &entries,
+        "open-docs",
+        "Opens a parameterized URL",
+        &[("https://example.com".to_string(), "target_url".to_string())],
+    )
+    .unwrap();
+    assert_eq!(skill.steps.len(), 1);
+    assert_eq!(skill.parameters, vec!["target_url"]);
+    assert_eq!(skill.steps[0].args["text"], "{{target_url}}");
+
+    let (wf_path, md_path) =
+        save_compiled_skill(&skill, Some(&tmp.path().join("skills")), Some(&tmp.path().join("agy")))
+            .unwrap();
+    assert!(wf_path.is_file());
+    let md = std::fs::read_to_string(md_path.unwrap()).unwrap();
+    assert!(md.contains("acu skill run open-docs --var target_url=<value>"));
+
+    // Playwright import
+    let pw = import_playwright_json(
+        r##"{"actions":[{"action":"fill","selector":"#q","text":"rust"},{"action":"press","key":"Enter"}]}"##,
+    )
+    .unwrap();
+    assert_eq!(pw.len(), 2);
+    assert_eq!(pw[0].action, "type");
+    assert_eq!(pw[1].action, "press_key");
+
+    // Deterministic replay executes when window matches
+    let fake = FakeDesktopBackend::new();
+    fake.set_active_window(safe_win);
+    let mut vars = HashMap::new();
+    vars.insert("target_url".to_string(), "https://acu.local".to_string());
+    let rep = replay_skill(&skill, &vars, &fake, None, "focused").await.unwrap();
+    assert_eq!(rep.deterministic_steps, 1);
+    assert_eq!(rep.vision_fallback_steps, 0);
+    assert!(rep.stopped_reason.is_none());
+    let actions = fake.recorded_actions();
+    assert_eq!(actions[0].0, "type");
+    assert_eq!(actions[0].1["text"], "https://acu.local");
+
+    // Drift detected when active window changes and no fallback runner provided
+    fake.set_active_window(ActiveWindowInfo {
+        title: "Terminal".to_string(),
+        app_class: "alacritty".to_string(),
+        ..Default::default()
+    });
+    let drift = replay_skill(&skill, &vars, &fake, None, "focused").await.unwrap();
+    assert_eq!(drift.deterministic_steps, 0);
+    assert!(drift.stopped_reason.unwrap().contains("UI drift detected"));
+}

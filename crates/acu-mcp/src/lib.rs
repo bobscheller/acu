@@ -1,4 +1,7 @@
-//! Zero-SDK native MCP stdio server exposing Antigravity Computer Use (`acu`) tools and Control Center UI.
+//! Zero-SDK native MCP server exposing Antigravity Computer Use (`acu`) tools and Control Center UI
+//! over local `stdio` or authenticated Streamable HTTP (`2025-03-26`).
+
+pub mod http;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -232,8 +235,13 @@ pub fn tool_definitions() -> Value {
                     },
                     "virtual_desktop": {
                         "type": "boolean",
-                        "description": "Run on an isolated headless ACU-Virtual monitor when true.",
+                        "description": "Run on an isolated headless ACU-Virtual monitor (or default isolated Windows worker) when true.",
                         "default": false
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Optional worker target name from settings.workers ('local', 'hyprland_virtual', 'windows_sandbox', or remote Hyper-V/Tailscale worker id).",
+                        "default": ""
                     },
                     "max_steps": {
                         "type": "integer",
@@ -493,27 +501,26 @@ async fn call_tool(name: &str, args: &Map<String, Value>) -> std::result::Result
             let model_tier = arg_str(args, "model_tier", "fast");
             let display_id = arg_str(args, "display_id", "focused");
             let virtual_desktop = arg_bool(args, "virtual_desktop", false);
+            let target = arg_str(args, "target", "");
             let max_steps = arg_i64(args, "max_steps", 25);
             let wait = arg_bool(args, "wait", true);
             let timeout_dur = Duration::from_secs(if wait { 300 } else { 15 });
-            let res = rpc(
-                "core.submitPrompt",
-                json!({
-                    "goal": goal,
-                    "mode": "execute",
-                    "model": model_tier,
-                    "display": display_id,
-                    "virtual_desktop": virtual_desktop,
-                    "max_steps": max_steps,
-                    "route_live": false,
-                    "wait": wait
-                }),
-                true,
-                true,
-                timeout_dur,
-            )
-            .await
-            .map_err(|e| (false, e.to_string()))?;
+            let mut params = json!({
+                "goal": goal,
+                "mode": "execute",
+                "model": model_tier,
+                "display": display_id,
+                "virtual_desktop": virtual_desktop,
+                "max_steps": max_steps,
+                "route_live": false,
+                "wait": wait
+            });
+            if !target.trim().is_empty() {
+                params["target"] = json!(target.trim());
+            }
+            let res = rpc("core.submitPrompt", params, true, true, timeout_dur)
+                .await
+                .map_err(|e| (false, e.to_string()))?;
             Ok(ensure_object(res, "result"))
         }
         "acu_guide_user" => {

@@ -7,7 +7,9 @@ use acu_proto::{AudioBackend, PlatformBackend};
 pub mod audio;
 pub mod hyprland;
 pub mod image_ops;
+pub mod recorder;
 pub mod wayland_portal;
+pub mod windows_sandbox;
 
 #[cfg(target_os = "linux")]
 pub mod wayland_ffi;

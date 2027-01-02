@@ -284,3 +284,27 @@ fn test_live_wayland_protocol_probe() {
         "Expected live Wayland compositor to expose virtual pointer/keyboard/seat: {res}"
     );
 }
+
+
+#[test]
+fn windows_sandbox_manifest_is_hardened_and_escaped() {
+    use acu_hal::windows_sandbox::{build_wsb_manifest, WindowsSandboxConfig};
+    use std::path::PathBuf;
+
+    let cfg = WindowsSandboxConfig {
+        bin_dir: PathBuf::from(r"C:\Program Files\A&B<acu>\bin"),
+        token_dir: PathBuf::from(r"C:\Users\dev\acu-auth"),
+        port: 8787,
+        memory_mb: 1024, // should clamp up to 2048
+        vgpu: false,
+    };
+    let xml = build_wsb_manifest(&cfg);
+    assert!(xml.contains("<MemoryInMB>2048</MemoryInMB>"));
+    assert!(xml.contains("<ReadOnly>true</ReadOnly>"));
+    assert!(xml.contains("<VGpu>Disable</VGpu>"));
+    assert!(xml.contains("<ClipboardRedirection>Disable</ClipboardRedirection>"));
+    assert!(xml.contains("A&amp;B&lt;acu&gt;"));
+    assert!(xml.contains("--token-file"));
+    assert!(xml.contains("C:\\acu\\auth\\token.txt"));
+    assert!(!xml.contains("Bearer "));
+}
